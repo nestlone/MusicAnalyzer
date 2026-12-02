@@ -36,4 +36,5 @@ jobs:
             MusicAnalyzer.zip
             MusicAnalyzerSetup.exe
             SHA256SUMS.txt
+            VERSION
           generate_release_notes: true

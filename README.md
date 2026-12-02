@@ -41,7 +41,7 @@ git push origin main --tags
 
 安装路径保存在 `%LOCALAPPDATA%\MusicAnalyzerLauncher\install.txt`；要更换目录，删除该文件后重新启动，或在首次安装时直接浏览选择。
 
-推送 tag 后 GitHub Actions 会生成 `MusicAnalyzer.zip`、`SHA256SUMS.txt` 并创建 Release。
+推送 tag 后 GitHub Actions 会生成 `MusicAnalyzer.zip`、`MusicAnalyzerSetup.exe`、`SHA256SUMS.txt`、`VERSION` 并创建 Release。启动器优先使用 `releases/latest/download` 直链检查更新，不依赖 GitHub API，避免 API 限流/403。
 
 ## 安装
 

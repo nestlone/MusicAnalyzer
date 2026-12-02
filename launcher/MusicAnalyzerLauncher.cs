@@ -36,6 +36,7 @@ namespace MusicAnalyzerLauncher
         public string Tag;
         public string ZipUrl;
         public string SumsUrl;
+        public string ZipSha256;
     }
 
     internal sealed class LauncherForm : Form
@@ -276,6 +277,7 @@ namespace MusicAnalyzerLauncher
                 bool force = GetEnv("MUSICANALYZER_FORCE_UPDATE", "") == "1";
                 string directZip = GetEnv("MUSICANALYZER_ZIP_URL", "");
                 string pendingVersion = null;
+                string pendingZipSum = null;
 
                 ReleaseInfo release = null;
                 if (!string.IsNullOrEmpty(directZip))
@@ -289,28 +291,54 @@ namespace MusicAnalyzerLauncher
                 {
                     try
                     {
-                        release = QueryLatestRelease();
+                        release = QueryLatestDirect();
+                        Log("已连接最新 Release 直链");
                     }
-                    catch (Exception ex)
+                    catch (Exception directError)
                     {
-                        Log("检查更新失败: " + ex.Message);
-                        if (!hasApp)
-                            throw new Exception("未安装，且无法访问 GitHub Release: " + ex.Message);
+                        Log("直连检查失败: " + directError.Message);
+                        try
+                        {
+                            release = QueryLatestRelease();
+                            Log("已通过 GitHub API 获取 Release");
+                        }
+                        catch (Exception ex)
+                        {
+                            Log("检查更新失败: " + ex.Message);
+                            if (!hasApp)
+                                throw new Exception(
+                                    "未安装，且无法访问 GitHub Release: " + ex.Message);
+                        }
                     }
                 }
 
                 if (release != null && (!string.IsNullOrEmpty(release.ZipUrl)))
                 {
-                    if (force || !hasApp || release.Tag != localVersion)
+                    bool sameArchive = hasApp &&
+                        !string.IsNullOrEmpty(release.ZipSha256) &&
+                        string.Equals(ReadZipSum(), release.ZipSha256,
+                            StringComparison.OrdinalIgnoreCase);
+                    bool needUpdate;
+                    if (force || !hasApp)
+                        needUpdate = true;
+                    else if (!string.IsNullOrEmpty(release.ZipSha256))
+                        needUpdate = !sameArchive;
+                    else
+                        needUpdate = release.Tag != localVersion;
+
+                    if (needUpdate)
                     {
-                        Log("发现版本: " + release.Tag + "，本地: " + (string.IsNullOrEmpty(localVersion) ? "未安装" : localVersion));
+                        Log("发现版本: " + release.Tag + "，本地: " +
+                            (string.IsNullOrEmpty(localVersion) ? "未安装" : localVersion));
                         DownloadAndApply(release);
                         pendingVersion = release.Tag;
+                        pendingZipSum = release.ZipSha256;
                         localVersion = release.Tag;
                     }
                     else
                     {
-                        Log("已是最新版本: " + localVersion);
+                        Log("已是最新版本: " +
+                            (string.IsNullOrEmpty(localVersion) ? release.Tag : localVersion));
                     }
                 }
                 else if (!hasApp)
@@ -339,6 +367,10 @@ namespace MusicAnalyzerLauncher
                     File.WriteAllText(versionFile, pendingVersion, Utf8NoBom);
                     Log("已记录版本: " + pendingVersion);
                 }
+                if (!string.IsNullOrEmpty(pendingZipSum))
+                {
+                    File.WriteAllText(Path.Combine(home, ".zipsum"), pendingZipSum, Utf8NoBom);
+                }
 
                 CopyLauncher();
                 CreateShortcuts();
@@ -363,12 +395,49 @@ namespace MusicAnalyzerLauncher
             }
         }
 
+        private ReleaseInfo QueryLatestDirect()
+        {
+            string baseUrl = "https://github.com/" + repo + "/releases/latest/download/";
+            using (WebClient client = NewClient())
+            {
+                string sums = client.DownloadString(baseUrl + "SHA256SUMS.txt");
+                string hash = null;
+                string[] lines = sums.Split('\n');
+                foreach (string raw in lines)
+                {
+                    string line = raw.Trim();
+                    if (line.EndsWith("MusicAnalyzer.zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int space = line.IndexOf(' ');
+                        if (space > 0)
+                            hash = line.Substring(0, space);
+                    }
+                }
+                if (string.IsNullOrEmpty(hash))
+                    throw new Exception("直连校验文件中没有 MusicAnalyzer.zip");
+                ReleaseInfo info = new ReleaseInfo();
+                info.ZipUrl = baseUrl + "MusicAnalyzer.zip";
+                info.SumsUrl = baseUrl + "SHA256SUMS.txt";
+                info.ZipSha256 = hash;
+                try
+                {
+                    info.Tag = client.DownloadString(baseUrl + "VERSION").Trim();
+                }
+                catch
+                {
+                    info.Tag = "latest";
+                }
+                return info;
+            }
+        }
+
         private ReleaseInfo QueryLatestRelease()
         {
             string url = apiBase + "/repos/" + repo + "/releases/latest";
             string json;
             using (WebClient client = NewClient())
             {
+                client.Headers["Accept"] = "application/vnd.github+json";
                 json = client.DownloadString(url);
             }
             Match tagMatch = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
@@ -490,7 +559,8 @@ namespace MusicAnalyzerLauncher
                     lower.StartsWith("outputs/") || lower.StartsWith(".venv/") ||
                     lower.StartsWith(".git/") || lower.StartsWith("launcher.log") ||
                     lower.Contains("/__pycache__/") || lower.StartsWith("__pycache__/") ||
-                    lower == ".version" || lower == ".mirror_env.bat")
+                    lower == ".version" || lower == ".mirror_env.bat" ||
+                    lower == ".zipsum")
                     continue;
                 string target = Path.Combine(home, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(target));
@@ -701,11 +771,24 @@ namespace MusicAnalyzerLauncher
             return "";
         }
 
+        private string ReadZipSum()
+        {
+            try
+            {
+                string path = Path.Combine(home, ".zipsum");
+                if (File.Exists(path))
+                    return File.ReadAllText(path, Encoding.UTF8).Trim();
+            }
+            catch
+            {
+            }
+            return "";
+        }
+
         private static WebClient NewClient()
         {
             WebClient client = new WebClient();
             client.Headers["User-Agent"] = "MusicAnalyzerLauncher/1.0";
-            client.Headers["Accept"] = "application/vnd.github+json";
             return client;
         }
 
@@ -844,7 +927,7 @@ namespace MusicAnalyzerLauncher
             }
             string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + message;
             logBox.AppendText(line + "\r\n");
-            try { File.AppendAllText(logFile, line + "\r\n", Encoding.UTF8); }
+            try { File.AppendAllText(logFile, line + "\r\n", Utf8NoBom); }
             catch { }
         }
 
