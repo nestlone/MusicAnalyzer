@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.request
+
+from .config import chat_url
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+def _post(url: str, key: str, body: dict, timeout: int) -> dict:
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def chat(
+    llm_cfg: dict,
+    system_prompt: str,
+    user_prompt: str,
+    emitter=None,
+    stage: str | None = None,
+) -> tuple[str, str]:
+    """返回 (正文, 思考过程)。思考过程可能为空。"""
+    key = (llm_cfg.get("api_key") or "").strip()
+    if not key:
+        raise LLMError("未配置 LLM API Key，请在设置中填写")
+    base_url = llm_cfg.get("base_url") or "https://api.deepseek.com"
+    url = chat_url(base_url)
+    model = llm_cfg.get("model") or "deepseek-flash"
+    timeout = int(llm_cfg.get("timeout") or 300)
+    temperature = float(llm_cfg.get("temperature", 0.4))
+    max_tokens = int(llm_cfg.get("max_tokens") or 8192)
+
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": False,
+        "response_format": {"type": "json_object"},
+    }
+
+    thinking = bool(llm_cfg.get("thinking"))
+    thinking_param = (llm_cfg.get("thinking_param") or "thinking").strip()
+    if thinking:
+        if thinking_param == "reasoning_effort":
+            body["reasoning_effort"] = "high"
+        elif thinking_param:
+            body[thinking_param] = True
+
+    last_error: Exception | None = None
+    for attempt in range(4):
+        try:
+            response = _post(url, key, body, timeout)
+            message = response["choices"][0]["message"]
+            content = (message.get("content") or "").strip()
+            reasoning = (
+                message.get("reasoning_content")
+                or message.get("reasoning")
+                or ""
+            ).strip()
+            if not content:
+                raise LLMError("LLM 返回空内容")
+            return content, reasoning
+        except urllib.error.HTTPError as exc:
+            detail = exc.read()[:800].decode("utf-8", "replace")
+            last_error = LLMError(f"LLM HTTP {exc.code}: {detail}")
+            if exc.code == 400:
+                changed = False
+                if "response_format" in body:
+                    body.pop("response_format", None)
+                    changed = True
+                    if emitter:
+                        emitter.log(
+                            "WARN",
+                            "接口不接受 response_format，已改为在文本中提取 JSON",
+                            stage=stage,
+                        )
+                elif thinking and thinking_param and thinking_param in body:
+                    body.pop(thinking_param, None)
+                    changed = True
+                    if emitter:
+                        emitter.log(
+                            "WARN",
+                            f"接口不接受思考参数 {thinking_param}，已自动关闭该字段",
+                            stage=stage,
+                        )
+                if changed and attempt < 3:
+                    continue
+            if exc.code == 429 or exc.code >= 500:
+                time.sleep(3 + attempt * 4)
+                continue
+            raise last_error
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            if attempt == 3:
+                raise
+            time.sleep(2 + attempt * 3)
+    raise last_error or LLMError("LLM 请求失败")
+
+
+def extract_json(text: str) -> dict:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:]
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError(f"未找到 JSON 对象: {text[:200]}")
+    return json.loads(cleaned[start : end + 1])

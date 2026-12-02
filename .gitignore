@@ -1,0 +1,10 @@
+.venv/
+.mirror_env.bat
+__pycache__/
+*.pyc
+config.json
+outputs/
+test_output*/
+test_audio.wav
+test_config.json
+gui_preview.png

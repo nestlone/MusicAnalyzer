@@ -1,0 +1,8 @@
+# 可选：更高质量的人声分轨（需要单独下载 UVR/RoFormer 模型）
+audio-separator
+
+# 可选：人声情感模型
+transformers
+
+# 可选：更准的鼓轨节拍
+BeatNet
