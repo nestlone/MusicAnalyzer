@@ -158,6 +158,8 @@ class SettingsDialog(QDialog):
         self.audio_emotion.setChecked(bool(pipeline.get("enable_audio_emotion")))
         self.use_beatnet = QCheckBox("使用 BeatNet 检测鼓轨节拍（需安装 BeatNet）")
         self.use_beatnet.setChecked(bool(pipeline.get("use_beatnet")))
+        self.refine_stems = QCheckBox("追加钢琴/吉他分轨（htdemucs_6s，较慢，质量有限）")
+        self.refine_stems.setChecked(bool(pipeline.get("refine_stems")))
 
         self.output_dir = QLineEdit(str(pipeline.get("output_dir", "")))
         browse = QPushButton("浏览")
@@ -184,6 +186,7 @@ class SettingsDialog(QDialog):
         form.addRow("", self.allow_no_sep)
         form.addRow("", self.audio_emotion)
         form.addRow("", self.use_beatnet)
+        form.addRow("", self.refine_stems)
         form.addRow("下载源", self.mirror_mode)
         form.addRow("HF Endpoint", self.hf_endpoint)
         form.addRow("输出目录", output_widget)
@@ -229,6 +232,7 @@ class SettingsDialog(QDialog):
         pipeline["allow_no_separation"] = self.allow_no_sep.isChecked()
         pipeline["enable_audio_emotion"] = self.audio_emotion.isChecked()
         pipeline["use_beatnet"] = self.use_beatnet.isChecked()
+        pipeline["refine_stems"] = self.refine_stems.isChecked()
         pipeline["output_dir"] = self.output_dir.text().strip()
 
         downloads = self.cfg.setdefault("downloads", {})

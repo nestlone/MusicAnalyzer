@@ -115,6 +115,7 @@ pip install -r requirements-optional.txt
 - **Soniox**：API Key、模型（默认 `stt-async-v6`）、语言提示（默认 `zh,en`）、可选翻译目标。
 - **LLM**：Base URL（默认 `https://api.deepseek.com`）、API Key、模型（默认 `deepseek-flash`）、思考模式开关、思考参数名、温度、最大输出。
 - **分轨**：Demucs 模型、设备（CPU/CUDA）、是否允许分轨失败后使用原曲。
+- **追加钢琴/吉他分轨**：勾选后保留 4 轨高质量结果，再跑一次 `htdemucs_6s` 补出 piano/guitar 轨。`htdemucs_6s` 的钢琴轨可能有串音和伪影，只作为参考；其他弦乐/合成器仍会留在 other。
 - **输出目录**。
 
 密钥保存在本机 `config.json`，不会写入日志。
@@ -124,7 +125,7 @@ pip install -r requirements-optional.txt
 | 阶段 | 内容 |
 |---|---|
 | 预处理 | ffmpeg 统一为 44.1kHz 双声道 WAV |
-| 分轨 | Demucs `htdemucs_ft` 四轨；可选 RoFormer 人声 |
+| 分轨 | Demucs `htdemucs_ft` 四轨；可选 RoFormer 人声；可追加 `htdemucs_6s` 钢琴/吉他轨 |
 | 歌词转写 | 人声上传 Soniox，词级时间戳，自动合并成句 |
 | 节奏/节拍 | 全曲节拍网格 + drums/bass/other/vocals 每轨 onset、BPM、同步率、syncopation、响度 |
 | 调式/和弦 | Krumhansl 调式 + chroma 模板和弦；若装了 Chordino 则优先 |

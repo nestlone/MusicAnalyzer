@@ -46,14 +46,22 @@ def _find_stems(root: Path) -> dict[str, str]:
     return found
 
 
-def _run_demucs(ctx: Context, mix: str) -> dict[str, str]:
+def _run_demucs(
+    ctx: Context,
+    mix: str,
+    model: str | None = None,
+    out_subdir: str = "demucs",
+    detail: str | None = None,
+) -> dict[str, str]:
     if importlib.util.find_spec("demucs") is None:
         raise RuntimeError("未安装 demucs，请执行: pip install demucs")
-    model = ctx.pipeline_cfg.get("demucs_model") or "htdemucs_ft"
-    out = ctx.dir("separate") / "demucs"
+    model = model or ctx.pipeline_cfg.get("demucs_model") or "htdemucs_ft"
+    out = ctx.dir("separate") / out_subdir
     device = _device(ctx)
     ctx.emitter.log("INFO", f"Demucs 模型={model}，设备={device}", stage=STAGE_ID)
-    ctx.emitter.stage(STAGE_ID, "running", 0.1, f"Demucs 分轨（{model} / {device}）")
+    ctx.emitter.stage(
+        STAGE_ID, "running", 0.1, detail or f"Demucs 分轨（{model} / {device}）"
+    )
     cmd = [
         sys.executable,
         "-m",
@@ -79,6 +87,36 @@ def _run_demucs(ctx: Context, mix: str) -> dict[str, str]:
     if "vocals" not in stems:
         raise RuntimeError("Demucs 未输出 vocals.wav")
     return stems
+
+
+def _refine_stems(ctx: Context, mix: str, stems: dict[str, str]) -> tuple[dict[str, str], bool]:
+    if not bool(ctx.pipeline_cfg.get("refine_stems")):
+        return stems, False
+    if "piano" in stems and "guitar" in stems:
+        return stems, False
+    primary = ctx.pipeline_cfg.get("demucs_model") or "htdemucs_ft"
+    if primary == "htdemucs_6s":
+        return stems, False
+    try:
+        ctx.emitter.log(
+            "WARN",
+            "追加 htdemucs_6s：钢琴/吉他轨质量有限，可能有串音和伪影",
+            stage=STAGE_ID,
+        )
+        extra = _run_demucs(
+            ctx,
+            mix,
+            model="htdemucs_6s",
+            out_subdir="demucs_6s",
+            detail="追加钢琴/吉他分轨（htdemucs_6s）",
+        )
+        for name in ("piano", "guitar"):
+            if name in extra:
+                stems[name] = extra[name]
+        return stems, True
+    except Exception as exc:  # noqa: BLE001
+        ctx.emitter.log("WARN", f"追加钢琴/吉他分轨失败: {exc}", stage=STAGE_ID)
+        return stems, False
 
 
 def _audio_separator_exe() -> str | None:
@@ -166,6 +204,9 @@ def run(ctx: Context) -> dict:
 
         if "vocals" not in stems:
             raise RuntimeError("分轨结果缺少 vocals")
+        stems, refined = _refine_stems(ctx, mix, stems)
+        if refined:
+            method = method + "+6s"
         vocals = stems["vocals"]
         emitter.stage(STAGE_ID, "running", 0.98, "分轨完成")
         result = {"method": method, "stems": stems, "vocals": vocals}

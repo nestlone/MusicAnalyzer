@@ -28,6 +28,7 @@ DEFAULTS = {
     "pipeline": {
         "separator": "demucs",
         "demucs_model": "htdemucs_ft",
+        "refine_stems": False,
         "roformer_model": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
         "allow_no_separation": False,
         "enable_audio_emotion": False,
