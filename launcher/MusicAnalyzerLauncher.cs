@@ -41,6 +41,9 @@ namespace MusicAnalyzerLauncher
     internal sealed class LauncherForm : Form
     {
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+        private readonly Label pathLabel;
+        private readonly TextBox pathBox;
+        private readonly Button browseButton;
         private readonly Label statusLabel;
         private readonly ProgressBar progress;
         private readonly TextBox logBox;
@@ -48,26 +51,30 @@ namespace MusicAnalyzerLauncher
         private readonly Button launchButton;
         private readonly Button checkButton;
         private readonly Button openButton;
-        private readonly string home;
+        private string home;
         private readonly string repo;
         private readonly string apiBase;
-        private readonly string versionFile;
-        private readonly string logFile;
+        private string versionFile;
+        private string logFile;
         private bool busy;
 
         public LauncherForm()
         {
             Text = "Music Analyzer 安装 / 更新";
-            ClientSize = new Size(640, 420);
-            MinimumSize = new Size(560, 360);
+            ClientSize = new Size(640, 470);
+            MinimumSize = new Size(620, 440);
             StartPosition = FormStartPosition.CenterScreen;
             Font = new Font("Microsoft YaHei UI", 9F);
 
             string envHome = Environment.GetEnvironmentVariable("MUSICANALYZER_HOME");
+            string savedPath = ReadSavedPath();
             string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+            bool portable = File.Exists(Path.Combine(exeDir, "portable.flag"));
             if (!string.IsNullOrEmpty(envHome))
                 home = Path.GetFullPath(envHome);
-            else if (File.Exists(Path.Combine(exeDir, "portable.flag")))
+            else if (!string.IsNullOrEmpty(savedPath))
+                home = savedPath;
+            else if (portable)
                 home = exeDir;
             else
                 home = Path.Combine(
@@ -80,13 +87,26 @@ namespace MusicAnalyzerLauncher
             versionFile = Path.Combine(home, ".version");
             logFile = Path.Combine(home, "launcher.log");
 
+            pathLabel = new Label();
+            pathLabel.Text = "安装目录";
+            pathLabel.SetBounds(16, 14, 70, 24);
+
+            pathBox = new TextBox();
+            pathBox.SetBounds(90, 12, 444, 24);
+            pathBox.Text = home;
+
+            browseButton = new Button();
+            browseButton.Text = "浏览…";
+            browseButton.SetBounds(540, 10, 84, 28);
+            browseButton.Click += delegate { BrowseFolder(); };
+
             statusLabel = new Label();
             statusLabel.Text = "准备中…";
             statusLabel.AutoSize = false;
-            statusLabel.SetBounds(16, 14, 608, 24);
+            statusLabel.SetBounds(16, 48, 608, 24);
 
             progress = new ProgressBar();
-            progress.SetBounds(16, 42, 608, 16);
+            progress.SetBounds(16, 76, 608, 16);
             progress.Style = ProgressBarStyle.Marquee;
             progress.MarqueeAnimationSpeed = 0;
 
@@ -94,31 +114,34 @@ namespace MusicAnalyzerLauncher
             logBox.Multiline = true;
             logBox.ReadOnly = true;
             logBox.ScrollBars = ScrollBars.Vertical;
-            logBox.SetBounds(16, 68, 608, 286);
+            logBox.SetBounds(16, 102, 608, 286);
             logBox.BackColor = Color.FromArgb(30, 34, 42);
             logBox.ForeColor = Color.FromArgb(218, 224, 235);
             logBox.Font = new Font("Consolas", 9F);
 
             mainButton = new Button();
             mainButton.Text = "安装 / 更新并启动";
-            mainButton.SetBounds(16, 366, 170, 34);
+            mainButton.SetBounds(16, 406, 170, 34);
             mainButton.Click += delegate { StartFlow(true); };
 
             launchButton = new Button();
             launchButton.Text = "仅启动";
-            launchButton.SetBounds(194, 366, 100, 34);
+            launchButton.SetBounds(194, 406, 100, 34);
             launchButton.Click += delegate { StartFlow(false); };
 
             checkButton = new Button();
             checkButton.Text = "检查更新";
-            checkButton.SetBounds(302, 366, 100, 34);
+            checkButton.SetBounds(302, 406, 100, 34);
             checkButton.Click += delegate { StartFlow(true); };
 
             openButton = new Button();
             openButton.Text = "打开安装目录";
-            openButton.SetBounds(502, 366, 122, 34);
+            openButton.SetBounds(502, 406, 122, 34);
             openButton.Click += delegate { OpenHome(); };
 
+            Controls.Add(pathLabel);
+            Controls.Add(pathBox);
+            Controls.Add(browseButton);
             Controls.Add(statusLabel);
             Controls.Add(progress);
             Controls.Add(logBox);
@@ -129,9 +152,81 @@ namespace MusicAnalyzerLauncher
 
             Load += delegate
             {
+                bool autoStart = !string.IsNullOrEmpty(envHome) ||
+                    !string.IsNullOrEmpty(savedPath) ||
+                    (portable && File.Exists(Path.Combine(home, "main.py")));
                 Log("安装目录: " + home);
-                StartFlow(true);
+                if (autoStart)
+                {
+                    StartFlow(true);
+                }
+                else
+                {
+                    SetStatus("请选择安装目录，然后点击“安装 / 更新并启动”");
+                    SetProgress(0);
+                    SetButtons(true);
+                }
             };
+        }
+
+        private static string LauncherDataDir()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MusicAnalyzerLauncher");
+        }
+
+        private static string ReadSavedPath()
+        {
+            try
+            {
+                string file = Path.Combine(LauncherDataDir(), "install.txt");
+                if (!File.Exists(file))
+                    return "";
+                return File.ReadAllText(file, Encoding.UTF8).Trim();
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static void SaveSavedPath(string path)
+        {
+            try
+            {
+                string dir = LauncherDataDir();
+                Directory.CreateDirectory(dir);
+                File.WriteAllText(Path.Combine(dir, "install.txt"), path, Utf8NoBom);
+            }
+            catch
+            {
+            }
+        }
+
+        private void BrowseFolder()
+        {
+            using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+            {
+                dialog.Description = "选择 Music Analyzer 安装目录";
+                dialog.SelectedPath = pathBox.Text;
+                dialog.ShowNewFolderButton = true;
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                    pathBox.Text = dialog.SelectedPath;
+            }
+        }
+
+        private string ResolveInstallPath()
+        {
+            string value = pathBox.Text.Trim();
+            if (string.IsNullOrEmpty(value))
+                throw new Exception("安装目录不能为空");
+            string full = Path.GetFullPath(value);
+            Directory.CreateDirectory(full);
+            string probe = Path.Combine(full, ".write_test_" + Guid.NewGuid().ToString("N"));
+            File.WriteAllText(probe, "ok", Encoding.UTF8);
+            File.Delete(probe);
+            return full;
         }
 
         private static string GetEnv(string name, string fallback)
@@ -144,6 +239,23 @@ namespace MusicAnalyzerLauncher
         {
             if (busy)
                 return;
+            string chosen;
+            try
+            {
+                chosen = ResolveInstallPath();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "安装目录不可用：\n" + ex.Message,
+                    "安装目录", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            home = chosen;
+            pathBox.Text = home;
+            versionFile = Path.Combine(home, ".version");
+            logFile = Path.Combine(home, "launcher.log");
+            SaveSavedPath(home);
+            Log("安装目录: " + home);
             busy = true;
             SetButtons(false);
             SetProgress(-1);
@@ -686,6 +798,8 @@ namespace MusicAnalyzerLauncher
                 BeginInvoke(new Action<bool>(SetButtons), enabled);
                 return;
             }
+            pathBox.Enabled = enabled;
+            browseButton.Enabled = enabled;
             mainButton.Enabled = enabled;
             launchButton.Enabled = enabled;
             checkButton.Enabled = enabled;

@@ -19,8 +19,8 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 
 启动器会：
 
-- 安装到 `%LOCALAPPDATA%\MusicAnalyzer`
-- 首次运行自动下载最新源码包并运行 `setup.bat`
+- 首次运行选择安装目录（默认 `%LOCALAPPDATA%\MusicAnalyzer`），路径会记住
+- 首次安装下载最新源码包并运行 `setup.bat`
 - 创建桌面和开始菜单快捷方式
 - 启动 GUI
 - 以后每次启动自动检查 GitHub Release 更新；有新版本时下载并校验 SHA-256，保留 `.venv`、`config.json` 和 `outputs`
@@ -34,10 +34,12 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 ```bat
 build_launcher.bat
 git add .
-git commit -m "Release v0.2.0"
-git tag v0.2.0
+git commit -m "Release v0.2.1"
+git tag v0.2.1
 git push origin main --tags
 ```
+
+安装路径保存在 `%LOCALAPPDATA%\MusicAnalyzerLauncher\install.txt`；要更换目录，删除该文件后重新启动，或在首次安装时直接浏览选择。
 
 推送 tag 后 GitHub Actions 会生成 `MusicAnalyzer.zip`、`SHA256SUMS.txt` 并创建 Release。
 
