@@ -8,6 +8,7 @@ if not exist "%CSC%" (
   exit /b 1
 )
 "%CSC%" /nologo /target:winexe /out:"%~dp0MusicAnalyzerSetup.exe" /optimize+ ^
+  /win32icon:"%~dp0assets\MusicAnalyzer.ico" ^
   /reference:System.dll /reference:System.Core.dll ^
   /reference:System.Drawing.dll /reference:System.Windows.Forms.dll ^
   /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll ^
