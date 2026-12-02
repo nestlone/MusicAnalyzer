@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Net.Cache;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -398,9 +399,10 @@ namespace MusicAnalyzerLauncher
         private ReleaseInfo QueryLatestDirect()
         {
             string baseUrl = "https://github.com/" + repo + "/releases/latest/download/";
+            string nonce = "?t=" + DateTime.UtcNow.Ticks;
             using (WebClient client = NewClient())
             {
-                string sums = client.DownloadString(baseUrl + "SHA256SUMS.txt");
+                string sums = client.DownloadString(baseUrl + "SHA256SUMS.txt" + nonce);
                 string hash = null;
                 string[] lines = sums.Split('\n');
                 foreach (string raw in lines)
@@ -416,19 +418,19 @@ namespace MusicAnalyzerLauncher
                 if (string.IsNullOrEmpty(hash))
                     throw new Exception("直连校验文件中没有 MusicAnalyzer.zip");
                 ReleaseInfo info = new ReleaseInfo();
-                info.ZipUrl = baseUrl + "MusicAnalyzer.zip";
-                info.SumsUrl = baseUrl + "SHA256SUMS.txt";
+                info.ZipUrl = baseUrl + "MusicAnalyzer.zip" + nonce;
+                info.SumsUrl = baseUrl + "SHA256SUMS.txt" + nonce;
                 info.ZipSha256 = hash;
                 string version = null;
                 try
                 {
-                    version = client.DownloadString(baseUrl + "version.txt").Trim();
+                    version = client.DownloadString(baseUrl + "version.txt" + nonce).Trim();
                 }
                 catch
                 {
                     try
                     {
-                        version = client.DownloadString(baseUrl + "VERSION").Trim();
+                        version = client.DownloadString(baseUrl + "VERSION" + nonce).Trim();
                     }
                     catch
                     {
@@ -797,6 +799,9 @@ namespace MusicAnalyzerLauncher
         {
             WebClient client = new WebClient();
             client.Headers["User-Agent"] = "MusicAnalyzerLauncher/1.0";
+            client.Headers["Cache-Control"] = "no-cache";
+            client.Headers["Pragma"] = "no-cache";
+            client.CachePolicy = new RequestCachePolicy(RequestCacheLevel.NoCacheNoStore);
             return client;
         }
 
