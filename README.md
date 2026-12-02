@@ -145,5 +145,6 @@ GUI 运行时同样会自动选择 HuggingFace 源（Demucs 权重、可选情�
 
 - **找不到 ffmpeg**：安装 ffmpeg 并把 `bin` 加入 PATH。
 - **缺少 demucs**：`pip install demucs`；或在设置中勾选“分轨失败时使用原曲继续”。
-- **LLM 400 错误**：接口可能不接受 `thinking` 或 `response_format`，程序会自动重试并关闭对应字段；也可在设置里改“思考参数名”。
+- **LLM 400/422 错误**：DeepSeek 官方接口的 `thinking` 必须是对象 `{"type":"enabled"}`，程序已按此发送；如果换用其他 OpenAI 兼容端点，可在设置里把“思考参数名”改为 `enable_thinking` 或 `reasoning_effort`。接口不接受 `response_format` 时程序会自动重试并改为从文本提取 JSON。
+- **故事分析只显示 error**：先看 `run.log` 里的 `LLM HTTP ...`；API Key、模型名、余额或接口参数问题都会记录在这里。
 - **歌词为空**：Soniox Key 未配置、音频无人声或纯器乐，都会导致空歌词；故事分析会自动降低置信度。

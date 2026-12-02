@@ -115,8 +115,8 @@ class SettingsDialog(QDialog):
         form.addRow("超时（秒）", self.llm_timeout)
         form.addRow("", self.show_keys)
         hint = QLabel(
-            "如果 DeepSeek 官方接口不接受 thinking 参数，程序会自动回退；"
-            "也可以把模型改为 deepseek-reasoner。"
+            "DeepSeek 官方接口使用 thinking: {type: enabled}；"
+            "Qwen 风格端点可选 enable_thinking，其他端点可选 reasoning_effort。"
         )
         hint.setWordWrap(True)
         hint.setObjectName("Hint")

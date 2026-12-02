@@ -59,11 +59,14 @@ def chat(
 
     thinking = bool(llm_cfg.get("thinking"))
     thinking_param = (llm_cfg.get("thinking_param") or "thinking").strip()
-    if thinking:
-        if thinking_param == "reasoning_effort":
+    if thinking_param == "thinking":
+        body["thinking"] = {"type": "enabled" if thinking else "disabled"}
+    elif thinking_param == "enable_thinking":
+        if thinking:
+            body["enable_thinking"] = True
+    elif thinking_param == "reasoning_effort":
+        if thinking:
             body["reasoning_effort"] = "high"
-        elif thinking_param:
-            body[thinking_param] = True
 
     last_error: Exception | None = None
     for attempt in range(4):
@@ -82,9 +85,19 @@ def chat(
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:800].decode("utf-8", "replace")
             last_error = LLMError(f"LLM HTTP {exc.code}: {detail}")
-            if exc.code == 400:
+            if exc.code in (400, 422):
                 changed = False
-                if "response_format" in body:
+                detail_lower = detail.lower()
+                if thinking_param and thinking_param in body and "thinking" in detail_lower:
+                    body.pop(thinking_param, None)
+                    changed = True
+                    if emitter:
+                        emitter.log(
+                            "WARN",
+                            f"接口不接受思考参数 {thinking_param}，已自动关闭该字段",
+                            stage=stage,
+                        )
+                elif "response_format" in body:
                     body.pop("response_format", None)
                     changed = True
                     if emitter:
@@ -93,7 +106,7 @@ def chat(
                             "接口不接受 response_format，已改为在文本中提取 JSON",
                             stage=stage,
                         )
-                elif thinking and thinking_param and thinking_param in body:
+                elif thinking_param and thinking_param in body:
                     body.pop(thinking_param, None)
                     changed = True
                     if emitter:
