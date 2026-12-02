@@ -10,6 +10,37 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 - 情感识别（音频启发式 + 歌词 LLM + 可选人声情感模型）
 - DeepSeek `deepseek-flash` 故事分析（默认开启思考模式）
 
+
+## 安装（GitHub Release）
+
+1. 打开 https://github.com/nestlone/MusicAnalyzer/releases
+2. 下载 `MusicAnalyzerSetup.exe`
+3. 双击运行
+
+启动器会：
+
+- 安装到 `%LOCALAPPDATA%\MusicAnalyzer`
+- 首次运行自动下载最新源码包并运行 `setup.bat`
+- 创建桌面和开始菜单快捷方式
+- 启动 GUI
+- 以后每次启动自动检查 GitHub Release 更新；有新版本时下载并校验 SHA-256，保留 `.venv`、`config.json` 和 `outputs`
+
+前置条件：Python 3.10+ 和 ffmpeg/ffprobe（启动器会检测 Python，缺失时提示下载地址）。
+
+便携模式：把启动器放在一个目录，并在旁边创建空文件 `portable.flag`，安装目录就变成启动器所在目录。
+
+开发者发布：
+
+```bat
+build_launcher.bat
+git add .
+git commit -m "Release v0.2.0"
+git tag v0.2.0
+git push origin main --tags
+```
+
+推送 tag 后 GitHub Actions 会生成 `MusicAnalyzer.zip`、`SHA256SUMS.txt` 并创建 Release。
+
 ## 安装
 
 需要 Python 3.10+（本机为 3.13），并安装 ffmpeg/ffprobe 到 PATH。

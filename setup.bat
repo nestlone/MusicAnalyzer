@@ -2,6 +2,7 @@
 setlocal
 cd /d "%~dp0"
 chcp 65001 >nul
+if /I "%~1"=="--no-pause" set "NOPAUSE=1"
 
 echo ============================================================
 echo   Music Analyzer - one-click setup
@@ -14,7 +15,7 @@ if %errorlevel%==0 (
   where python >nul 2>nul
   if errorlevel 1 (
     echo [ERROR] Python not found. Install Python 3.10+ first.
-    pause
+    if not defined NOPAUSE pause
     exit /b 1
   )
   set "PY=python"
@@ -33,7 +34,7 @@ if not exist ".venv\Scripts\python.exe" (
   %PY% -m venv .venv
   if errorlevel 1 (
     echo [ERROR] Failed to create venv.
-    pause
+    if not defined NOPAUSE pause
     exit /b 1
   )
 ) else (
@@ -105,12 +106,12 @@ if errorlevel 1 (
 echo.
 echo Setup complete. Run run.bat to start the GUI.
 echo Optional extras: pip install -r requirements-optional.txt
-pause
+if not defined NOPAUSE pause
 exit /b 0
 
 :fail
 echo.
 echo [ERROR] Setup failed. Check the message above.
 echo Tip: set TORCH_INDEX or PIP_INDEX_URL manually if a mirror is unavailable.
-pause
+if not defined NOPAUSE pause
 exit /b 1

@@ -9,3 +9,8 @@ test_audio.wav
 test_config.json
 gui_preview.png
 *_preview.png
+
+launcher_test_home/
+launcher_test_payload/
+launcher_test.zip
+launcher.log

@@ -1,0 +1,770 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace MusicAnalyzerLauncher
+{
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+            }
+            catch
+            {
+            }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new LauncherForm());
+        }
+    }
+
+    internal sealed class ReleaseInfo
+    {
+        public string Tag;
+        public string ZipUrl;
+        public string SumsUrl;
+    }
+
+    internal sealed class LauncherForm : Form
+    {
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+        private readonly Label statusLabel;
+        private readonly ProgressBar progress;
+        private readonly TextBox logBox;
+        private readonly Button mainButton;
+        private readonly Button launchButton;
+        private readonly Button checkButton;
+        private readonly Button openButton;
+        private readonly string home;
+        private readonly string repo;
+        private readonly string apiBase;
+        private readonly string versionFile;
+        private readonly string logFile;
+        private bool busy;
+
+        public LauncherForm()
+        {
+            Text = "Music Analyzer 安装 / 更新";
+            ClientSize = new Size(640, 420);
+            MinimumSize = new Size(560, 360);
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Microsoft YaHei UI", 9F);
+
+            string envHome = Environment.GetEnvironmentVariable("MUSICANALYZER_HOME");
+            string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+            if (!string.IsNullOrEmpty(envHome))
+                home = Path.GetFullPath(envHome);
+            else if (File.Exists(Path.Combine(exeDir, "portable.flag")))
+                home = exeDir;
+            else
+                home = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "MusicAnalyzer");
+            Directory.CreateDirectory(home);
+
+            repo = GetEnv("MUSICANALYZER_REPO", "nestlone/MusicAnalyzer");
+            apiBase = GetEnv("MUSICANALYZER_API", "https://api.github.com").TrimEnd('/');
+            versionFile = Path.Combine(home, ".version");
+            logFile = Path.Combine(home, "launcher.log");
+
+            statusLabel = new Label();
+            statusLabel.Text = "准备中…";
+            statusLabel.AutoSize = false;
+            statusLabel.SetBounds(16, 14, 608, 24);
+
+            progress = new ProgressBar();
+            progress.SetBounds(16, 42, 608, 16);
+            progress.Style = ProgressBarStyle.Marquee;
+            progress.MarqueeAnimationSpeed = 0;
+
+            logBox = new TextBox();
+            logBox.Multiline = true;
+            logBox.ReadOnly = true;
+            logBox.ScrollBars = ScrollBars.Vertical;
+            logBox.SetBounds(16, 68, 608, 286);
+            logBox.BackColor = Color.FromArgb(30, 34, 42);
+            logBox.ForeColor = Color.FromArgb(218, 224, 235);
+            logBox.Font = new Font("Consolas", 9F);
+
+            mainButton = new Button();
+            mainButton.Text = "安装 / 更新并启动";
+            mainButton.SetBounds(16, 366, 170, 34);
+            mainButton.Click += delegate { StartFlow(true); };
+
+            launchButton = new Button();
+            launchButton.Text = "仅启动";
+            launchButton.SetBounds(194, 366, 100, 34);
+            launchButton.Click += delegate { StartFlow(false); };
+
+            checkButton = new Button();
+            checkButton.Text = "检查更新";
+            checkButton.SetBounds(302, 366, 100, 34);
+            checkButton.Click += delegate { StartFlow(true); };
+
+            openButton = new Button();
+            openButton.Text = "打开安装目录";
+            openButton.SetBounds(502, 366, 122, 34);
+            openButton.Click += delegate { OpenHome(); };
+
+            Controls.Add(statusLabel);
+            Controls.Add(progress);
+            Controls.Add(logBox);
+            Controls.Add(mainButton);
+            Controls.Add(launchButton);
+            Controls.Add(checkButton);
+            Controls.Add(openButton);
+
+            Load += delegate
+            {
+                Log("安装目录: " + home);
+                StartFlow(true);
+            };
+        }
+
+        private static string GetEnv(string name, string fallback)
+        {
+            string value = Environment.GetEnvironmentVariable(name);
+            return string.IsNullOrEmpty(value) ? fallback : value;
+        }
+
+        private void StartFlow(bool launchAfter)
+        {
+            if (busy)
+                return;
+            busy = true;
+            SetButtons(false);
+            SetProgress(-1);
+            ThreadStart starter = delegate { RunFlow(launchAfter); };
+            Thread thread = new Thread(starter);
+            thread.IsBackground = true;
+            thread.Start();
+        }
+
+        private void RunFlow(bool launchAfter)
+        {
+            try
+            {
+                SetStatus("检查更新…");
+                Log("开始检查 GitHub Release…");
+                string localVersion = ReadVersion();
+                bool hasApp = File.Exists(Path.Combine(home, "main.py"));
+                bool force = GetEnv("MUSICANALYZER_FORCE_UPDATE", "") == "1";
+                string directZip = GetEnv("MUSICANALYZER_ZIP_URL", "");
+                string pendingVersion = null;
+
+                ReleaseInfo release = null;
+                if (!string.IsNullOrEmpty(directZip))
+                {
+                    release = new ReleaseInfo();
+                    release.Tag = "direct";
+                    release.ZipUrl = directZip;
+                    release.SumsUrl = null;
+                }
+                else
+                {
+                    try
+                    {
+                        release = QueryLatestRelease();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("检查更新失败: " + ex.Message);
+                        if (!hasApp)
+                            throw new Exception("未安装，且无法访问 GitHub Release: " + ex.Message);
+                    }
+                }
+
+                if (release != null && (!string.IsNullOrEmpty(release.ZipUrl)))
+                {
+                    if (force || !hasApp || release.Tag != localVersion)
+                    {
+                        Log("发现版本: " + release.Tag + "，本地: " + (string.IsNullOrEmpty(localVersion) ? "未安装" : localVersion));
+                        DownloadAndApply(release);
+                        pendingVersion = release.Tag;
+                        localVersion = release.Tag;
+                    }
+                    else
+                    {
+                        Log("已是最新版本: " + localVersion);
+                    }
+                }
+                else if (!hasApp)
+                {
+                    throw new Exception("没有找到可用的 Release 安装包");
+                }
+
+                if (SetupNeeded())
+                {
+                    if (!EnsurePython())
+                    {
+                        Finish(false);
+                        return;
+                    }
+                    SetStatus("安装 Python 依赖…");
+                    SetProgress(-1);
+                    Log("运行 setup.bat 安装/更新依赖…");
+                    int code = RunSetup();
+                    if (code != 0)
+                        throw new Exception("setup.bat 退出码 " + code + "，请查看上方日志");
+                    SaveRequirementsFingerprint();
+                }
+
+                if (!string.IsNullOrEmpty(pendingVersion))
+                {
+                    File.WriteAllText(versionFile, pendingVersion, Utf8NoBom);
+                    Log("已记录版本: " + pendingVersion);
+                }
+
+                CopyLauncher();
+                CreateShortcuts();
+                CheckFfmpeg();
+
+                if (launchAfter)
+                {
+                    SetStatus("启动 Music Analyzer…");
+                    LaunchApp();
+                }
+                else
+                {
+                    SetStatus("环境已就绪");
+                    Finish(true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("错误: " + ex.Message);
+                SetStatus("失败：" + ex.Message);
+                Finish(false);
+            }
+        }
+
+        private ReleaseInfo QueryLatestRelease()
+        {
+            string url = apiBase + "/repos/" + repo + "/releases/latest";
+            string json;
+            using (WebClient client = NewClient())
+            {
+                json = client.DownloadString(url);
+            }
+            Match tagMatch = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+            if (!tagMatch.Success)
+                throw new Exception("Release 中没有 tag_name");
+            ReleaseInfo info = new ReleaseInfo();
+            info.Tag = tagMatch.Groups[1].Value;
+            info.ZipUrl = FindAsset(json, "MusicAnalyzer.zip");
+            info.SumsUrl = FindAsset(json, "SHA256SUMS.txt");
+            return info;
+        }
+
+        private static string FindAsset(string json, string fileName)
+        {
+            MatchCollection matches = Regex.Matches(
+                json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"");
+            foreach (Match match in matches)
+            {
+                string url = match.Groups[1].Value.Replace("\\/", "/");
+                string decoded;
+                try { decoded = Uri.UnescapeDataString(url); }
+                catch { decoded = url; }
+                if (decoded.EndsWith("/" + fileName, StringComparison.OrdinalIgnoreCase))
+                    return url;
+            }
+            return null;
+        }
+
+        private void DownloadAndApply(ReleaseInfo release)
+        {
+            string tempDir = Path.Combine(
+                Path.GetTempPath(),
+                "MusicAnalyzerUpdate_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            string zipPath = Path.Combine(tempDir, "MusicAnalyzer.zip");
+            try
+            {
+                SetStatus("下载 " + release.Tag + "…");
+                Log("下载: " + release.ZipUrl);
+                using (WebClient client = NewClient())
+                {
+                    client.DownloadProgressChanged += delegate(object sender, DownloadProgressChangedEventArgs e)
+                    {
+                        SetProgress(e.ProgressPercentage);
+                    };
+                    client.DownloadFile(release.ZipUrl, zipPath);
+                }
+                VerifyChecksum(release, zipPath);
+                SetStatus("解压更新包…");
+                string extractDir = Path.Combine(tempDir, "payload");
+                ZipFile.ExtractToDirectory(zipPath, extractDir);
+                ApplyPayload(extractDir);
+                Log("已解压更新包: " + release.Tag);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, true); }
+                catch { }
+            }
+        }
+
+        private void VerifyChecksum(ReleaseInfo release, string zipPath)
+        {
+            if (string.IsNullOrEmpty(release.SumsUrl))
+            {
+                Log("未提供 SHA256SUMS.txt，跳过校验");
+                return;
+            }
+            try
+            {
+                using (WebClient client = NewClient())
+                {
+                    string sums = client.DownloadString(release.SumsUrl);
+                    string expected = null;
+                    string[] lines = sums.Split('\n');
+                    foreach (string raw in lines)
+                    {
+                        string line = raw.Trim();
+                        if (line.EndsWith("MusicAnalyzer.zip", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int space = line.IndexOf(' ');
+                            if (space > 0)
+                                expected = line.Substring(0, space);
+                        }
+                    }
+                    if (string.IsNullOrEmpty(expected))
+                    {
+                        Log("校验文件中没有 MusicAnalyzer.zip 的哈希，跳过校验");
+                        return;
+                    }
+                    string actual = ComputeSha256(zipPath);
+                    if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+                        throw new Exception("安装包 SHA-256 校验失败");
+                    Log("SHA-256 校验通过");
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("校验失败: " + ex.Message);
+            }
+        }
+
+        private void ApplyPayload(string sourceRoot)
+        {
+            string appDir = Path.Combine(home, "app");
+            string guiDir = Path.Combine(home, "gui");
+            if (Directory.Exists(appDir))
+                Directory.Delete(appDir, true);
+            if (Directory.Exists(guiDir))
+                Directory.Delete(guiDir, true);
+
+            string rootFull = Path.GetFullPath(sourceRoot);
+            string[] files = Directory.GetFiles(sourceRoot, "*", SearchOption.AllDirectories);
+            foreach (string file in files)
+            {
+                string relative = file.Substring(rootFull.Length).TrimStart('\\', '/');
+                string lower = relative.Replace('\\', '/').ToLowerInvariant();
+                if (lower == "config.json" || lower == "musicanalyzersetup.exe" ||
+                    lower.StartsWith("outputs/") || lower.StartsWith(".venv/") ||
+                    lower.StartsWith(".git/") || lower.StartsWith("launcher.log") ||
+                    lower.Contains("/__pycache__/") || lower.StartsWith("__pycache__/") ||
+                    lower == ".version" || lower == ".mirror_env.bat")
+                    continue;
+                string target = Path.Combine(home, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(target));
+                File.Copy(file, target, true);
+            }
+        }
+
+        private bool EnsurePython()
+        {
+            string python = FindPython();
+            if (string.IsNullOrEmpty(python))
+            {
+                Log("未检测到 Python 3.10+。");
+                Invoke(new Action(delegate
+                {
+                    DialogResult result = MessageBox.Show(this,
+                        "未检测到 Python 3.10+。\n\n是否打开 Python 官方下载页？",
+                        "需要 Python", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    if (result == DialogResult.Yes)
+                        OpenUrl("https://www.python.org/downloads/windows/");
+                }));
+                return false;
+            }
+            Log("Python: " + python);
+            return true;
+        }
+
+        private int RunSetup()
+        {
+            string script = Path.Combine(home, "setup.bat");
+            if (!File.Exists(script))
+                throw new Exception("setup.bat 不存在");
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = "cmd.exe";
+            psi.Arguments = "/c setup.bat --no-pause";
+            psi.WorkingDirectory = home;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+            psi.StandardErrorEncoding = Encoding.UTF8;
+            using (Process process = new Process())
+            {
+                process.StartInfo = psi;
+                process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null) Log(e.Data);
+                };
+                process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
+                {
+                    if (e.Data != null) Log(e.Data);
+                };
+                process.Start();
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+                process.WaitForExit();
+                return process.ExitCode;
+            }
+        }
+
+        private void LaunchApp()
+        {
+            if (GetEnv("MUSICANALYZER_NO_LAUNCH", "") == "1")
+            {
+                Log("测试模式：跳过启动");
+                Finish(true);
+                return;
+            }
+            string pythonw = Path.Combine(home, ".venv", "Scripts", "pythonw.exe");
+            if (!File.Exists(pythonw))
+                pythonw = FindPythonw();
+            if (string.IsNullOrEmpty(pythonw))
+                throw new Exception("没有找到 pythonw.exe");
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = pythonw;
+            psi.Arguments = "main.py";
+            psi.WorkingDirectory = home;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            Process.Start(psi);
+            Log("已启动 Music Analyzer");
+            SetStatus("已启动");
+            Finish(true);
+            Thread.Sleep(300);
+            Invoke(new Action(Close));
+        }
+
+        private void CopyLauncher()
+        {
+            if (GetEnv("MUSICANALYZER_NO_SHORTCUTS", "") == "1")
+                return;
+            try
+            {
+                string source = Application.ExecutablePath;
+                string target = Path.Combine(home, "MusicAnalyzer.exe");
+                if (!string.Equals(Path.GetFullPath(source), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Copy(source, target, true);
+                    Log("启动器已复制到: " + target);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("复制启动器失败: " + ex.Message);
+            }
+        }
+
+        private void CreateShortcuts()
+        {
+            if (GetEnv("MUSICANALYZER_NO_SHORTCUTS", "") == "1")
+                return;
+            try
+            {
+                string target = Path.Combine(home, "MusicAnalyzer.exe");
+                if (!File.Exists(target))
+                    return;
+                string desktop = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+                    "Music Analyzer.lnk");
+                string programs = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+                    "Music Analyzer.lnk");
+                string script = string.Format(
+                    "$w=New-Object -ComObject WScript.Shell; foreach($p in @('{0}','{1}')) {{ $s=$w.CreateShortcut($p); $s.TargetPath='{2}'; $s.WorkingDirectory='{3}'; $s.IconLocation='{2}'; $s.Save() }}",
+                    EscapePs(desktop), EscapePs(programs), EscapePs(target), EscapePs(home));
+                RunHidden("powershell.exe",
+                    "-NoProfile -ExecutionPolicy Bypass -Command \"" + script + "\"",
+                    home);
+            }
+            catch (Exception ex)
+            {
+                Log("创建快捷方式失败: " + ex.Message);
+            }
+        }
+
+        private static string EscapePs(string value)
+        {
+            return value.Replace("'", "''");
+        }
+
+        private void CheckFfmpeg()
+        {
+            if (string.IsNullOrEmpty(Where("ffmpeg")))
+            {
+                Log("警告: 未找到 ffmpeg，请安装 ffmpeg 并加入 PATH");
+                SetStatus("环境已就绪，但缺少 ffmpeg");
+            }
+        }
+
+        private bool SetupNeeded()
+        {
+            string venvPython = Path.Combine(home, ".venv", "Scripts", "pythonw.exe");
+            if (!File.Exists(venvPython))
+                return true;
+            string fingerprint = RequirementsFingerprint();
+            if (string.IsNullOrEmpty(fingerprint))
+                return false;
+            string marker = Path.Combine(home, ".requirements.sha");
+            try
+            {
+                return !File.Exists(marker) || File.ReadAllText(marker).Trim() != fingerprint;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private string RequirementsFingerprint()
+        {
+            string[] names = new string[] { "requirements.txt", "requirements-demucs.txt" };
+            StringBuilder builder = new StringBuilder();
+            foreach (string name in names)
+            {
+                string path = Path.Combine(home, name);
+                if (!File.Exists(path))
+                    continue;
+                builder.Append(name).Append('=').Append(ComputeSha256(path)).Append(';');
+            }
+            return builder.ToString();
+        }
+
+        private void SaveRequirementsFingerprint()
+        {
+            string fingerprint = RequirementsFingerprint();
+            if (string.IsNullOrEmpty(fingerprint))
+                return;
+            try
+            {
+                File.WriteAllText(Path.Combine(home, ".requirements.sha"), fingerprint, Utf8NoBom);
+            }
+            catch
+            {
+            }
+        }
+
+        private string ReadVersion()
+        {
+            try
+            {
+                if (File.Exists(versionFile))
+                    return File.ReadAllText(versionFile, Encoding.UTF8).Trim();
+            }
+            catch
+            {
+            }
+            return "";
+        }
+
+        private static WebClient NewClient()
+        {
+            WebClient client = new WebClient();
+            client.Headers["User-Agent"] = "MusicAnalyzerLauncher/1.0";
+            client.Headers["Accept"] = "application/vnd.github+json";
+            return client;
+        }
+
+        private static string FindPython()
+        {
+            string py = Where("py");
+            if (!string.IsNullOrEmpty(py) && RunHidden("py", "-3 -c \"import sys; print(sys.version)\"", null) == 0)
+                return py;
+            string python = Where("python");
+            if (!string.IsNullOrEmpty(python) && RunHidden("python", "-c \"import sys; print(sys.version)\"", null) == 0)
+                return python;
+            return null;
+        }
+
+        private static string FindPythonw()
+        {
+            string pythonw = Where("pythonw");
+            if (!string.IsNullOrEmpty(pythonw))
+                return pythonw;
+            return null;
+        }
+
+        private static string Where(string name)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = "where";
+            psi.Arguments = name;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            try
+            {
+                using (Process p = Process.Start(psi))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit();
+                    if (p.ExitCode != 0)
+                        return null;
+                    string[] lines = output.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                    return lines.Length > 0 ? lines[0].Trim() : null;
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static int RunHidden(string fileName, string arguments, string workingDirectory)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = fileName;
+            psi.Arguments = arguments;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            if (!string.IsNullOrEmpty(workingDirectory))
+                psi.WorkingDirectory = workingDirectory;
+            try
+            {
+                using (Process p = Process.Start(psi))
+                {
+                    p.WaitForExit();
+                    return p.ExitCode;
+                }
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        private static string ComputeSha256(string path)
+        {
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream stream = File.OpenRead(path))
+            {
+                byte[] hash = sha.ComputeHash(stream);
+                StringBuilder builder = new StringBuilder();
+                foreach (byte b in hash)
+                    builder.Append(b.ToString("x2"));
+                return builder.ToString();
+            }
+        }
+
+        private void SetButtons(bool enabled)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<bool>(SetButtons), enabled);
+                return;
+            }
+            mainButton.Enabled = enabled;
+            launchButton.Enabled = enabled;
+            checkButton.Enabled = enabled;
+        }
+
+        private void SetStatus(string text)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<string>(SetStatus), text);
+                return;
+            }
+            statusLabel.Text = text;
+        }
+
+        private void SetProgress(int percent)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<int>(SetProgress), percent);
+                return;
+            }
+            if (percent < 0)
+            {
+                progress.Style = ProgressBarStyle.Marquee;
+                progress.MarqueeAnimationSpeed = 30;
+            }
+            else
+            {
+                progress.Style = ProgressBarStyle.Continuous;
+                progress.MarqueeAnimationSpeed = 0;
+                progress.Value = Math.Max(0, Math.Min(100, percent));
+            }
+        }
+
+        private void Log(string message)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<string>(Log), message);
+                return;
+            }
+            string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + message;
+            logBox.AppendText(line + "\r\n");
+            try { File.AppendAllText(logFile, line + "\r\n", Encoding.UTF8); }
+            catch { }
+        }
+
+        private void Finish(bool ok)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<bool>(Finish), ok);
+                return;
+            }
+            busy = false;
+            SetButtons(true);
+            if (ok)
+            {
+                progress.Style = ProgressBarStyle.Continuous;
+                progress.Value = 100;
+            }
+            else
+            {
+                progress.Style = ProgressBarStyle.Continuous;
+                progress.Value = 0;
+            }
+        }
+
+        private void OpenHome()
+        {
+            try { Process.Start(home); }
+            catch { }
+        }
+
+        private static void OpenUrl(string url)
+        {
+            try { Process.Start(url); }
+            catch { }
+        }
+    }
+}

@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build source archive and checksums
+        shell: pwsh
+        run: |
+          git archive --format=zip --output=MusicAnalyzer.zip HEAD
+          $lines = @()
+          $zipHash = (Get-FileHash MusicAnalyzer.zip -Algorithm SHA256).Hash.ToLower()
+          $lines += "$zipHash  MusicAnalyzer.zip"
+          if (Test-Path MusicAnalyzerSetup.exe) {
+            $exeHash = (Get-FileHash MusicAnalyzerSetup.exe -Algorithm SHA256).Hash.ToLower()
+            $lines += "$exeHash  MusicAnalyzerSetup.exe"
+          }
+          $lines | Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            MusicAnalyzer.zip
+            MusicAnalyzerSetup.exe
+            SHA256SUMS.txt
+          generate_release_notes: true
