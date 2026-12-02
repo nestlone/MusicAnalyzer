@@ -8,3 +8,4 @@ test_output*/
 test_audio.wav
 test_config.json
 gui_preview.png
+*_preview.png

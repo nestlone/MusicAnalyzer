@@ -154,6 +154,7 @@ class MainWindow(QMainWindow):
         self.workdir: Path | None = None
         self.running = False
         self._hf_endpoint: str | None = None
+        self.result_window = None
         self._stdout_buf = ""
         self._stderr_buf = ""
         self._started_at = 0.0
@@ -273,9 +274,9 @@ class MainWindow(QMainWindow):
         self.btn_open_out = QPushButton("打开输出目录")
         self.btn_open_out.setEnabled(False)
         self.btn_open_out.clicked.connect(self.open_output)
-        self.btn_open_report = QPushButton("查看报告")
+        self.btn_open_report = QPushButton("查看分析结果")
         self.btn_open_report.setEnabled(False)
-        self.btn_open_report.clicked.connect(self.open_report)
+        self.btn_open_report.clicked.connect(lambda: self.open_result_viewer())
         bottom.addWidget(self.btn_open_out)
         bottom.addWidget(self.btn_open_report)
         bottom.addStretch(1)
@@ -333,6 +334,15 @@ class MainWindow(QMainWindow):
         file_menu.addAction(open_action)
         file_menu.addSeparator()
         file_menu.addAction(quit_action)
+
+        result_menu = self.menuBar().addMenu("结果")
+        view_result = QAction("打开分析结果…", self)
+        view_result.setShortcut("Ctrl+R")
+        view_result.triggered.connect(lambda: self.open_result_viewer())
+        open_output = QAction("打开输出目录", self)
+        open_output.triggered.connect(self.open_output)
+        result_menu.addAction(view_result)
+        result_menu.addAction(open_output)
 
         settings_menu = self.menuBar().addMenu("设置")
         settings_action = QAction("打开设置…", self)
@@ -629,7 +639,9 @@ class MainWindow(QMainWindow):
             report = summary.get("report")
             self.report_path = Path(report) if report else None
             self.btn_open_out.setEnabled(True)
-            self.btn_open_report.setEnabled(bool(self.report_path and self.report_path.exists()))
+            self.btn_open_report.setEnabled(
+                bool(self.result_path and self.result_path.exists())
+            )
         elif kind == "error":
             self._log("ERROR", event.get("message", ""))
         elif kind == "done":
@@ -657,7 +669,6 @@ class MainWindow(QMainWindow):
             self._log("ERROR", f"分析进程退出码 {exit_code}")
         if self.result_path and self.result_path.exists():
             self.btn_open_out.setEnabled(True)
-        if self.report_path and self.report_path.exists():
             self.btn_open_report.setEnabled(True)
 
     def _on_process_error(self, error) -> None:
@@ -731,16 +742,33 @@ class MainWindow(QMainWindow):
         else:
             self._log("WARN", "输出目录不存在")
 
-    def open_report(self) -> None:
-        path = self.report_path
-        if not path and self.workdir:
-            candidate = self.workdir / "story" / "report.md"
-            if candidate.exists():
-                path = candidate
-        if path and path.exists():
-            self._open_path(path)
-        else:
-            self._log("WARN", "报告尚未生成")
+    def open_result_viewer(self, path: str | Path | None = None) -> None:
+        candidate = Path(path) if path else self.result_path
+        if candidate and candidate.is_dir():
+            candidate = candidate / "result.json"
+        if not candidate or not candidate.exists():
+            selected, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择分析结果",
+                str(ROOT / "outputs"),
+                "分析结果 (result.json);;JSON 文件 (*.json)",
+            )
+            if not selected:
+                return
+            candidate = Path(selected)
+        from gui.result_window import ResultWindow
+
+        try:
+            if self.result_window is None:
+                self.result_window = ResultWindow(candidate, self)
+            else:
+                self.result_window.load_result(candidate)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "无法打开结果", str(exc))
+            return
+        self.result_window.show()
+        self.result_window.raise_()
+        self.result_window.activateWindow()
 
     def _open_path(self, path: Path) -> None:
         try:
