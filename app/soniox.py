@@ -145,11 +145,36 @@ def delete_remote(key: str, file_id: str | None, transcription_id: str | None) -
             pass
 
 
-def _flush(text: str, start_ms: float, end_ms: float, words: list[dict], languages: list[str]):
+LINE_MERGE_VERSION = 2
+PUNCT_CHARS = "，,。.！!？?；;：:、…—–-（）()《》〈〉“”\"'‘’"
+SENTENCE_END = "。！？.!?；;"
+LEADING_PUNCT = re.compile(r"^[\s，,。.！!？?；;：:、…—–\-]+")
+
+
+def _normalize_text(text: str) -> str:
     cleaned = re.sub(r"[ \t]+", " ", text).strip()
-    if not cleaned:
+    cleaned = re.sub(r"\s+([，,。.！!？?；;：:、])", r"\1", cleaned)
+    cleaned = re.sub(r"(?<=[㐀-鿿])\s+(?=[㐀-鿿])", "", cleaned)
+    cleaned = re.sub(r"([，,。.！!？?；;：:、])\1+", r"\1", cleaned)
+    return LEADING_PUNCT.sub("", cleaned).strip()
+
+
+def _is_punct(text: str) -> bool:
+    stripped = text.strip()
+    return bool(stripped) and all(ch in PUNCT_CHARS for ch in stripped)
+
+
+def _has_content(text: str) -> bool:
+    core = re.sub(r"[\s" + re.escape(PUNCT_CHARS) + "]", "", text)
+    return bool(core)
+
+
+def _flush(text: str, start_ms: float, end_ms: float, words: list[dict], languages: list[str]):
+    cleaned = _normalize_text(text)
+    if not cleaned or not _has_content(cleaned):
         return None
-    lang = max(set(languages), key=languages.count) if languages else ""
+    langs = [lang for lang in languages if lang]
+    lang = max(set(langs), key=langs.count) if langs else ""
     confidences = [w.get("confidence") for w in words if w.get("confidence") is not None]
     line = {
         "start": round(start_ms / 1000.0, 3),
@@ -169,10 +194,24 @@ def _flush(text: str, start_ms: float, end_ms: float, words: list[dict], languag
     return line
 
 
+def _append_to_line(line: dict, token: dict) -> None:
+    text = token.get("text") or ""
+    end_ms = float(token.get("end_ms", token.get("start_ms", 0)))
+    line["text"] = _normalize_text(line["text"] + text)
+    line["end"] = round(max(line["end"], end_ms / 1000.0), 3)
+    line["words"].append(
+        {
+            "text": text,
+            "start": round(token.get("start_ms", 0) / 1000.0, 3),
+            "end": round(end_ms / 1000.0, 3),
+        }
+    )
+
+
 def tokens_to_lines(
     tokens: list[dict],
-    max_gap_ms: int = 700,
-    max_line_ms: int = 6000,
+    max_gap_ms: int = 1200,
+    max_line_ms: int = 18000,
     max_chars_cjk: int = 40,
     max_chars_latin: int = 84,
 ) -> list[dict]:
@@ -182,6 +221,9 @@ def tokens_to_lines(
     buf_langs: list[str] = []
     buf_start = 0.0
     buf_end = 0.0
+    leading_re = re.compile(
+        r"^([" + re.escape(PUNCT_CHARS) + r"]+)(.*)$", re.S
+    )
 
     def flush() -> None:
         nonlocal buf_text, buf_words, buf_langs, buf_start, buf_end
@@ -203,20 +245,48 @@ def tokens_to_lines(
             continue
         start_ms = float(token.get("start_ms", 0))
         end_ms = float(token.get("end_ms", start_ms))
+
+        leading = ""
+        rest = text
+        match = leading_re.match(text)
+        if match:
+            leading = match.group(1).strip()
+            rest = match.group(2)
+
+        if leading:
+            if buf_words and start_ms - buf_end > 2500:
+                flush()
+            if buf_words:
+                buf_text += leading
+                buf_words.append({**token, "text": leading})
+                buf_langs.append(token.get("language") or "")
+                buf_end = max(buf_end, end_ms)
+                if leading[-1] in SENTENCE_END or (buf_end - buf_start) > max_line_ms:
+                    flush()
+            elif lines and start_ms - lines[-1]["end"] * 1000 <= 2500:
+                _append_to_line(lines[-1], {**token, "text": leading})
+            if not rest.strip():
+                continue
+
+        if not rest.strip():
+            continue
         if buf_words and start_ms - buf_end > max_gap_ms:
             flush()
         if not buf_words:
             buf_start = start_ms
-        buf_text += text
-        buf_words.append(token)
+            if lines:
+                buf_start = max(buf_start, lines[-1]["end"] * 1000 + 1)
+        buf_text += rest
+        buf_words.append({**token, "text": rest})
         buf_langs.append(token.get("language") or "")
         buf_end = max(buf_end, end_ms)
 
         cjk = len(re.findall(r"[㐀-鿿぀-ヿ가-힯]", buf_text))
         latin = len(re.findall(r"[A-Za-z0-9']", buf_text))
         too_long = cjk >= max_chars_cjk or latin >= max_chars_latin
-        punctuated = text.strip()[-1:] in "。！？.!?；;"
-        if too_long or punctuated or (buf_end - buf_start) > max_line_ms:
+        if rest.strip()[-1:] in SENTENCE_END:
+            flush()
+        elif too_long or (buf_end - buf_start) > max_line_ms:
             flush()
 
     flush()
@@ -283,6 +353,7 @@ def process_audio(
             "text": full_text,
             "lines": lines,
             "transcription_id": transcription_id,
+            "line_merge_version": LINE_MERGE_VERSION,
         }
         if translated_text:
             result["translation_text"] = translated_text

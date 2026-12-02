@@ -9,6 +9,7 @@ from pathlib import Path
 from . import audio
 from .config import load_config, redacted_config
 from .events import Emitter
+from .soniox import LINE_MERGE_VERSION
 from .stages import asr, emotion, harmony, melody, prepare, rhythm, separate, story
 from .stages.base import Context, clean_json
 
@@ -32,6 +33,8 @@ def _cache_ok(stage_id: str, payload: dict | None) -> bool:
         return Path(payload.get("mix_path", "")).exists()
     if stage_id == "separate":
         return Path(payload.get("vocals", "")).exists()
+    if stage_id == "asr":
+        return payload.get("line_merge_version") == LINE_MERGE_VERSION
     return True
 
 
