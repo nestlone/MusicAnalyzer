@@ -7,13 +7,14 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSlider,
     QTabWidget,
     QTableWidget,
@@ -165,6 +167,78 @@ class WaveformWidget(QWidget):
         self.seekRequested.emit(max(0.0, min(1.0, ratio)))
 
 
+class StemRow(QFrame):
+    playRequested = Signal(str)
+    seekRequested = Signal(str, float)
+    openRequested = Signal(str)
+
+    def __init__(self, name: str, label: str, path: str) -> None:
+        super().__init__()
+        self.name = name
+        self.path = path
+        self.duration = 0.0
+        self.setObjectName("StemRow")
+        self.setProperty("active", "false")
+        self.setStyleSheet(
+            "QFrame#StemRow { background: #ffffff; border: 1px solid #e1e5ef; "
+            "border-radius: 10px; } "
+            "QFrame#StemRow[active=\"true\"] { border: 1px solid #4b7bec; "
+            "background: #f7f9ff; }"
+        )
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(8)
+
+        name_label = QLabel(label)
+        name_label.setFixedWidth(86)
+        name_label.setStyleSheet("font-weight: 600;")
+        self.btn_play = QPushButton("播放")
+        self.btn_play.setFixedWidth(70)
+        self.btn_play.clicked.connect(lambda: self.playRequested.emit(self.name))
+        self.waveform = WaveformWidget()
+        self.waveform.setMinimumHeight(64)
+        self.waveform.setMaximumHeight(78)
+        self.waveform.seekRequested.connect(
+            lambda ratio: self.seekRequested.emit(self.name, ratio)
+        )
+        self.time_label = QLabel("00:00 / --:--")
+        self.time_label.setFixedWidth(120)
+        self.btn_open = QPushButton("系统打开")
+        self.btn_open.setFixedWidth(90)
+        self.btn_open.clicked.connect(lambda: self.openRequested.emit(self.name))
+
+        layout.addWidget(name_label)
+        layout.addWidget(self.btn_play)
+        layout.addWidget(self.waveform, 1)
+        layout.addWidget(self.time_label)
+        layout.addWidget(self.btn_open)
+
+    def load_waveform(self) -> None:
+        self.waveform.load(self.path)
+        self.duration = self.waveform.duration
+        self.time_label.setText(f"00:00 / {_fmt_time(self.duration)}")
+
+    def set_active(self, active: bool) -> None:
+        self.setProperty("active", "true" if active else "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def set_playing(self, playing: bool) -> None:
+        self.btn_play.setText("暂停" if playing else "播放")
+
+    def set_position(self, ms: int) -> None:
+        self.waveform.set_position(ms)
+        duration = self.duration or self.waveform.duration
+        self.time_label.setText(
+            f"{_fmt_time(ms / 1000)} / {_fmt_time(duration)}"
+        )
+
+    def reset_position(self) -> None:
+        self.waveform.set_ratio(0)
+        duration = self.duration or self.waveform.duration
+        self.time_label.setText(f"00:00 / {_fmt_time(duration)}")
+
+
 class ResultWindow(QMainWindow):
     def __init__(self, result_path: str | Path | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -176,7 +250,10 @@ class ResultWindow(QMainWindow):
         self.result_path = Path(".")
         self.stems: dict[str, str] = {}
         self.lyric_lines: list[dict] = []
-        self._seeking = False
+        self.stem_rows: dict[str, StemRow] = {}
+        self.active_stem: str | None = None
+        self._pending_seek: float | None = None
+        self._pending_waveforms: list[str] = []
         self.player = None
         self.audio_output = None
 
@@ -236,55 +313,41 @@ class ResultWindow(QMainWindow):
 
     def _build_player_tab(self) -> None:
         layout = QVBoxLayout(self.player_tab)
-        controls = QHBoxLayout()
-        controls.addWidget(QLabel("轨道"))
-        self.stem_combo = QComboBox()
-        self.stem_combo.setMinimumWidth(160)
-        self.stem_combo.currentIndexChanged.connect(self._on_stem_changed)
-        controls.addWidget(self.stem_combo)
-        self.btn_play = QPushButton("播放")
-        self.btn_play.clicked.connect(self.toggle_play)
-        self.btn_stop = QPushButton("停止")
-        self.btn_stop.clicked.connect(self.stop_playback)
-        self.btn_system = QPushButton("系统播放器打开")
-        self.btn_system.clicked.connect(self.open_stem_external)
-        self.time_label = QLabel("00:00 / 00:00")
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(QLabel("当前："))
+        self.now_label = QLabel("未选择")
+        self.now_label.setStyleSheet("font-weight: 600;")
+        toolbar.addWidget(self.now_label)
+        toolbar.addSpacing(12)
+        self.btn_stop_all = QPushButton("全部停止")
+        self.btn_stop_all.clicked.connect(self.stop_playback)
+        toolbar.addWidget(self.btn_stop_all)
+        toolbar.addStretch(1)
+        self.player_hint = QLabel("")
+        self.player_hint.setObjectName("Hint")
+        toolbar.addWidget(self.player_hint)
+        toolbar.addWidget(QLabel("音量"))
         self.volume = QSlider(Qt.Orientation.Horizontal)
         self.volume.setRange(0, 100)
         self.volume.setValue(80)
-        self.volume.setFixedWidth(120)
+        self.volume.setFixedWidth(130)
         self.volume.valueChanged.connect(self._on_volume)
-        controls.addWidget(self.btn_play)
-        controls.addWidget(self.btn_stop)
-        controls.addWidget(self.btn_system)
-        controls.addSpacing(12)
-        controls.addWidget(self.time_label)
-        controls.addStretch(1)
-        controls.addWidget(QLabel("音量"))
-        controls.addWidget(self.volume)
-        layout.addLayout(controls)
+        toolbar.addWidget(self.volume)
+        layout.addLayout(toolbar)
 
-        self.waveform = WaveformWidget()
-        self.waveform.seekRequested.connect(self.seek_ratio)
-        layout.addWidget(self.waveform)
-
-        self.position_slider = QSlider(Qt.Orientation.Horizontal)
-        self.position_slider.setRange(0, 1000)
-        self.position_slider.sliderPressed.connect(self._on_slider_pressed)
-        self.position_slider.sliderReleased.connect(self._on_slider_released)
-        self.position_slider.sliderMoved.connect(self._on_slider_moved)
-        layout.addWidget(self.position_slider)
-
-        self.player_hint = QLabel("")
-        self.player_hint.setObjectName("Hint")
-        self.player_hint.setWordWrap(True)
-        layout.addWidget(self.player_hint)
-        layout.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        container = QWidget()
+        self.stem_layout = QVBoxLayout(container)
+        self.stem_layout.setContentsMargins(0, 0, 0, 0)
+        self.stem_layout.setSpacing(8)
+        self.stem_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        scroll.setWidget(container)
+        layout.addWidget(scroll, 1)
 
         if not MULTIMEDIA_AVAILABLE:
-            self.btn_play.setEnabled(False)
-            self.btn_stop.setEnabled(False)
-            self.player_hint.setText("QtMultimedia 不可用，只能使用系统播放器打开分轨。")
+            self.player_hint.setText("QtMultimedia 不可用，请用各轨的“系统打开”。")
 
     def _build_lyrics_tab(self) -> None:
         layout = QVBoxLayout(self.lyrics_tab)
@@ -435,6 +498,16 @@ class ResultWindow(QMainWindow):
         layout.addWidget(table, 1)
 
     def _populate_player(self) -> None:
+        self.stem_rows.clear()
+        self.active_stem = None
+        self._pending_seek = None
+        self._pending_waveforms = []
+        while self.stem_layout.count():
+            item = self.stem_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.deleteLater()
+
         self.stems = {}
         prepare_mix = (self._prepare() or {}).get("mix_path")
         separate = self._separate() or {}
@@ -443,128 +516,132 @@ class ResultWindow(QMainWindow):
                 self.stems[name] = str(path)
         if prepare_mix and Path(prepare_mix).exists():
             self.stems.setdefault("mix", prepare_mix)
-        self.stem_combo.blockSignals(True)
-        self.stem_combo.clear()
-        for name in STEM_ORDER:
-            if name in self.stems:
-                self.stem_combo.addItem(STEM_LABELS.get(name, name), name)
-        self.stem_combo.blockSignals(False)
+
         if not self.stems:
-            self.btn_play.setEnabled(False)
-            self.btn_stop.setEnabled(False)
-            self.btn_system.setEnabled(False)
-            self.waveform.message = "没有可用的分轨文件"
-            self.waveform.peaks = None
-            self.waveform.update()
+            self.now_label.setText("没有可用分轨")
+            self.player_hint.setText("没有找到可播放的分轨文件。")
             return
-        self.btn_play.setEnabled(MULTIMEDIA_AVAILABLE)
-        self.btn_stop.setEnabled(MULTIMEDIA_AVAILABLE)
-        self.btn_system.setEnabled(True)
-        self.stem_combo.setCurrentIndex(0)
-        self._on_stem_changed(0)
 
-    def _current_stem_path(self) -> str | None:
-        name = self.stem_combo.currentData()
-        return self.stems.get(name) if name else None
+        for name in STEM_ORDER:
+            if name not in self.stems:
+                continue
+            row = StemRow(name, STEM_LABELS.get(name, name), self.stems[name])
+            row.playRequested.connect(self.play_stem)
+            row.seekRequested.connect(self.seek_stem)
+            row.openRequested.connect(self.open_stem_external)
+            self.stem_layout.addWidget(row)
+            self.stem_rows[name] = row
+            self._pending_waveforms.append(name)
+            if self.player is None:
+                row.btn_play.setEnabled(False)
+                row.btn_play.setToolTip("QtMultimedia 不可用，请使用系统打开")
 
-    def _on_stem_changed(self, index: int) -> None:
-        path = self._current_stem_path()
-        if not path:
-            return
-        self.stop_playback()
-        self.waveform.load(path)
-        self.position_slider.setValue(0)
-        self.time_label.setText("00:00 / 00:00")
-        if self.player is not None:
-            self.player.setSource(QUrl.fromLocalFile(path))
-            self.btn_play.setText("播放")
-        self.player_hint.setText("")
-        if self.waveform.duration:
-            self.time_label.setText(
-                f"00:00 / {_fmt_time(self.waveform.duration)}"
-            )
+        default = "vocals" if "vocals" in self.stems else next(iter(self.stems))
+        self._set_active(default)
+        QTimer.singleShot(0, self._load_next_waveform)
 
-    def toggle_play(self) -> None:
-        if self.player is None:
-            self.open_stem_external()
-            return
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self.player.pause()
-            self.btn_play.setText("播放")
+    def _load_next_waveform(self) -> None:
+        while self._pending_waveforms:
+            name = self._pending_waveforms.pop(0)
+            row = self.stem_rows.get(name)
+            if row is not None:
+                row.load_waveform()
+                break
+        if self._pending_waveforms:
+            QTimer.singleShot(10, self._load_next_waveform)
         else:
-            if self.player.source().isEmpty():
-                path = self._current_stem_path()
-                if not path:
-                    return
-                self.player.setSource(QUrl.fromLocalFile(path))
-            self.player.play()
-            self.btn_play.setText("暂停")
+            self.player_hint.setText("")
+
+    def _set_active(self, name: str) -> None:
+        if name not in self.stem_rows:
+            return
+        self.active_stem = name
+        for key, row in self.stem_rows.items():
+            row.set_active(key == name)
+        self.now_label.setText(STEM_LABELS.get(name, name))
+
+    def _active_row(self) -> StemRow | None:
+        return self.stem_rows.get(self.active_stem) if self.active_stem else None
+
+    def play_stem(self, name: str, seek_ratio: float | None = None) -> None:
+        row = self.stem_rows.get(name)
+        if row is None:
+            return
+        if self.player is None:
+            _open_path(row.path)
+            return
+        if self.active_stem == name:
+            if seek_ratio is not None:
+                self._seek_row(row, seek_ratio)
+                self.player.play()
+            elif self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self.player.pause()
+            else:
+                if self.player.source().isEmpty():
+                    self.player.setSource(QUrl.fromLocalFile(row.path))
+                self.player.play()
+            return
+
+        self.player.stop()
+        self._set_active(name)
+        self._pending_seek = seek_ratio
+        self.player.setSource(QUrl.fromLocalFile(row.path))
+        self.player.play()
+
+    def seek_stem(self, name: str, ratio: float) -> None:
+        self.play_stem(name, seek_ratio=ratio)
+
+    def _seek_row(self, row: StemRow, ratio: float) -> None:
+        duration = self.player.duration() if self.player else 0
+        if not duration:
+            duration = int(row.duration * 1000)
+        if duration:
+            self.player.setPosition(int(max(0.0, min(1.0, ratio)) * duration))
+            row.waveform.set_ratio(ratio)
 
     def stop_playback(self) -> None:
         if self.player is not None:
             self.player.stop()
-        self.btn_play.setText("播放")
-        self.waveform.set_ratio(0)
-        self.position_slider.setValue(0)
+        self._pending_seek = None
+        for row in self.stem_rows.values():
+            row.set_playing(False)
+            row.reset_position()
 
     def _on_state(self, state) -> None:
-        if state == QMediaPlayer.PlaybackState.PlayingState:
-            self.btn_play.setText("暂停")
-        elif state == QMediaPlayer.PlaybackState.PausedState:
-            self.btn_play.setText("播放")
-        elif state == QMediaPlayer.PlaybackState.StoppedState:
-            self.btn_play.setText("播放")
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        for name, row in self.stem_rows.items():
+            row.set_playing(playing and name == self.active_stem)
 
     def _on_duration(self, duration: int) -> None:
-        if not self.waveform.duration and duration:
-            self.waveform.duration = duration / 1000.0
-        self._update_time_label(self.player.position() if self.player else 0, duration)
+        row = self._active_row()
+        if row is None:
+            return
+        if duration and not row.duration:
+            row.duration = duration / 1000.0
+        if self._pending_seek is not None and duration:
+            ratio = self._pending_seek
+            self._pending_seek = None
+            self.player.setPosition(int(max(0.0, min(1.0, ratio)) * duration))
+            row.waveform.set_ratio(ratio)
+        row.set_position(self.player.position() if self.player else 0)
 
     def _on_position(self, position: int) -> None:
-        if not self._seeking:
-            self.position_slider.setValue(
-                int(1000 * position / max(1, self.player.duration()))
-            )
-            self.waveform.set_position(position)
-        duration = self.player.duration() if self.player else 0
-        self._update_time_label(position, duration)
-
-    def _update_time_label(self, position: int, duration: int) -> None:
-        if not duration and self.waveform.duration:
-            duration = int(self.waveform.duration * 1000)
-        self.time_label.setText(
-            f"{_fmt_time(position / 1000)} / {_fmt_time(duration / 1000)}"
-        )
-
-    def _on_slider_pressed(self) -> None:
-        self._seeking = True
-
-    def _on_slider_moved(self, value: int) -> None:
-        self.waveform.set_ratio(value / 1000)
-
-    def _on_slider_released(self) -> None:
-        self._seeking = False
-        self.seek_ratio(self.position_slider.value() / 1000)
-
-    def seek_ratio(self, ratio: float) -> None:
-        if self.player is None:
-            return
-        duration = self.player.duration()
-        if not duration and self.waveform.duration:
-            duration = int(self.waveform.duration * 1000)
-        if duration:
-            self.player.setPosition(int(max(0.0, min(1.0, ratio)) * duration))
-            self.waveform.set_ratio(ratio)
+        row = self._active_row()
+        if row is not None:
+            row.set_position(position)
 
     def _on_volume(self, value: int) -> None:
         if self.audio_output is not None:
             self.audio_output.setVolume(value / 100)
 
     def _on_player_error(self, error, message) -> None:
-        self.player_hint.setText(f"播放失败：{message or error}；可用“系统播放器打开”。")
+        self.player_hint.setText(f"播放失败：{message or error}；可用“系统打开”。")
 
-    def open_stem_external(self) -> None:
-        path = self._current_stem_path()
+    def open_stem_external(self, name: str | None = None) -> None:
+        target = name or self.active_stem
+        if not target:
+            return
+        path = self.stems.get(target)
         if path:
             _open_path(path)
 
@@ -590,18 +667,16 @@ class ResultWindow(QMainWindow):
         if row < 0 or row >= len(self.lyric_lines):
             return
         start = float(self.lyric_lines[row].get("start") or 0)
-        index = self.stem_combo.findData("vocals")
-        if index < 0:
-            index = self.stem_combo.findData("mix")
-        if index >= 0:
-            self.stem_combo.setCurrentIndex(index)
+        target = "vocals" if "vocals" in self.stem_rows else ("mix" if "mix" in self.stem_rows else None)
+        if not target:
+            return
+        stem_row = self.stem_rows[target]
+        duration = stem_row.duration or (
+            self.player.duration() / 1000 if self.player else 0
+        )
+        ratio = start / duration if duration > 0 else 0.0
         self.tabs.setCurrentWidget(self.player_tab)
-        if self.player is not None:
-            duration = self.player.duration() or int(self.waveform.duration * 1000)
-            if duration:
-                self.player.setPosition(int(min(start, duration / 1000) * 1000))
-            self.player.play()
-            self.btn_play.setText("暂停")
+        self.play_stem(target, seek_ratio=ratio)
 
     def _populate_rhythm(self) -> None:
         old = self.rhythm_tab.layout()
