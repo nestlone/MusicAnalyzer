@@ -203,6 +203,7 @@ class MainWindow(QMainWindow):
         self._finished_handled = False
         self.ffmpeg_thread: FfmpegInstallThread | None = None
         self.ffmpeg_ready = False
+        self.results_window = None
 
         self.setWindowTitle("Music Analyzer · 音乐分析流水线")
         self.resize(1240, 880)
@@ -367,6 +368,9 @@ class MainWindow(QMainWindow):
         self.btn_open_report.clicked.connect(lambda: self.open_result_viewer())
         bottom.addWidget(self.btn_open_out)
         bottom.addWidget(self.btn_open_report)
+        self.btn_results = QPushButton("结果列表")
+        self.btn_results.clicked.connect(self.open_results_list)
+        bottom.addWidget(self.btn_results)
         bottom.addStretch(1)
         left_layout.addLayout(bottom)
 
@@ -424,11 +428,15 @@ class MainWindow(QMainWindow):
         file_menu.addAction(quit_action)
 
         result_menu = self.menuBar().addMenu("结果")
-        view_result = QAction("打开分析结果…", self)
+        result_list = QAction("结果列表…", self)
+        result_list.setShortcut("Ctrl+L")
+        result_list.triggered.connect(self.open_results_list)
+        view_result = QAction("打开当前结果…", self)
         view_result.setShortcut("Ctrl+R")
         view_result.triggered.connect(lambda: self.open_result_viewer())
         open_output = QAction("打开输出目录", self)
         open_output.triggered.connect(self.open_output)
+        result_menu.addAction(result_list)
         result_menu.addAction(view_result)
         result_menu.addAction(open_output)
 
@@ -1040,6 +1048,8 @@ class MainWindow(QMainWindow):
                 entry["status"] = "done" if success else "error"
             entry["result"] = str(self.result_path) if success else ""
         self._refresh_batch_table()
+        if self.results_window is not None and self.results_window.isVisible():
+            self.results_window.refresh()
 
         total = len(self.batch_files)
         index = self.batch_index + 1
@@ -1128,20 +1138,31 @@ class MainWindow(QMainWindow):
         else:
             self._log("WARN", "输出目录不存在")
 
+    def _results_root(self) -> Path:
+        value = Path(self.cfg["pipeline"].get("output_dir") or (ROOT / "outputs"))
+        if not value.is_absolute():
+            value = ROOT / value
+        return value
+
+    def open_results_list(self, *args) -> None:
+        root = self._results_root()
+        from gui.results_list import ResultsListWindow
+
+        if self.results_window is None:
+            self.results_window = ResultsListWindow(root, self)
+        else:
+            self.results_window.set_output_root(root)
+        self.results_window.show()
+        self.results_window.raise_()
+        self.results_window.activateWindow()
+
     def open_result_viewer(self, path: str | Path | None = None) -> None:
         candidate = Path(path) if path else self.result_path
         if candidate and candidate.is_dir():
             candidate = candidate / "result.json"
         if not candidate or not candidate.exists():
-            selected, _ = QFileDialog.getOpenFileName(
-                self,
-                "选择分析结果",
-                str(ROOT / "outputs"),
-                "分析结果 (result.json);;JSON 文件 (*.json)",
-            )
-            if not selected:
-                return
-            candidate = Path(selected)
+            self.open_results_list()
+            return
         from gui.result_window import ResultWindow
 
         try:
