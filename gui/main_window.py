@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -84,18 +85,18 @@ LOG_COLORS = {
 
 
 class DropZone(QFrame):
-    fileDropped = Signal(str)
+    filesDropped = Signal(list)
     clicked = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("DropZone")
         self.setAcceptDrops(True)
-        self.setMinimumHeight(150)
+        self.setMinimumHeight(110)
         layout = QVBoxLayout(self)
         label = QLabel(
-            "<div style='font-size:20px;font-weight:600;'>拖拽音乐文件到这里</div>"
-            "<div style='margin-top:8px;color:#7a8194;'>或点击选择文件</div>"
+            "<div style='font-size:20px;font-weight:600;'>拖拽音乐文件或文件夹到这里</div>"
+            "<div style='margin-top:8px;color:#7a8194;'>可一次拖入多首，或点击选择文件</div>"
             "<div style='margin-top:6px;color:#9aa2b5;font-size:12px;'>"
             "wav / mp3 / flac / m4a / aac / ogg / opus / mp4</div>"
         )
@@ -103,14 +104,30 @@ class DropZone(QFrame):
         label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         layout.addWidget(label)
 
-    def _first_supported(self, event) -> str | None:
+    def _has_supported(self, event) -> bool:
         if not event.mimeData().hasUrls():
-            return None
+            return False
+        for url in event.mimeData().urls():
+            path = Path(url.toLocalFile())
+            if path.is_dir():
+                return True
+            if path.is_file() and path.suffix.lower() in SUPPORTED:
+                return True
+        return False
+
+    def _supported_paths(self, event) -> list[str]:
+        if not event.mimeData().hasUrls():
+            return []
+        found: list[str] = []
         for url in event.mimeData().urls():
             path = Path(url.toLocalFile())
             if path.is_file() and path.suffix.lower() in SUPPORTED:
-                return str(path)
-        return None
+                found.append(str(path))
+            elif path.is_dir():
+                for child in path.rglob("*"):
+                    if child.is_file() and child.suffix.lower() in SUPPORTED:
+                        found.append(str(child))
+        return found
 
     def _set_active(self, active: bool) -> None:
         self.setProperty("dragActive", "true" if active else "false")
@@ -118,25 +135,25 @@ class DropZone(QFrame):
         self.style().polish(self)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if self._first_supported(event):
+        if self._has_supported(event):
             event.acceptProposedAction()
             self._set_active(True)
         else:
             event.ignore()
 
     def dragMoveEvent(self, event) -> None:
-        if self._first_supported(event):
+        if self._has_supported(event):
             event.acceptProposedAction()
 
     def dragLeaveEvent(self, event) -> None:
         self._set_active(False)
 
     def dropEvent(self, event: QDropEvent) -> None:
-        path = self._first_supported(event)
+        paths = self._supported_paths(event)
         self._set_active(False)
-        if path:
+        if paths:
             event.acceptProposedAction()
-            self.fileDropped.emit(path)
+            self.filesDropped.emit(paths)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -160,9 +177,17 @@ class MainWindow(QMainWindow):
         self._started_at = 0.0
         self.log_entries: list[dict] = []
         self.stage_progress = {stage_id: 0.0 for stage_id, _ in STAGES}
+        self.batch_queue: list[dict] = []
+        self.batch_files: list[Path] = []
+        self.batch_index = 0
+        self.batch_active = False
+        self.batch_cancelled = False
+        self._current_file: Path | None = None
+        self._output_root: Path | None = None
+        self._finished_handled = False
 
         self.setWindowTitle("Music Analyzer · 音乐分析流水线")
-        self.resize(1240, 820)
+        self.resize(1240, 880)
         self.setStyleSheet(APP_QSS)
         self._build_ui()
         self._build_menu()
@@ -202,13 +227,57 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(hint)
 
         self.drop_zone = DropZone()
-        self.drop_zone.fileDropped.connect(self.set_file)
-        self.drop_zone.clicked.connect(self.choose_file)
+        self.drop_zone.filesDropped.connect(self.add_files)
+        self.drop_zone.clicked.connect(self.choose_files)
         left_layout.addWidget(self.drop_zone)
 
         self.file_label = QLabel("未选择文件")
         self.file_label.setObjectName("Hint")
         left_layout.addWidget(self.file_label)
+
+        pick_row = QHBoxLayout()
+        self.btn_pick_files = QPushButton("选择文件（可多选）")
+        self.btn_pick_files.clicked.connect(self.choose_files)
+        self.btn_pick_folder = QPushButton("选择文件夹")
+        self.btn_pick_folder.clicked.connect(self.choose_folder)
+        pick_row.addWidget(self.btn_pick_files)
+        pick_row.addWidget(self.btn_pick_folder)
+        pick_row.addStretch(1)
+        left_layout.addLayout(pick_row)
+
+        self.batch_group = QGroupBox("批量队列")
+        batch_layout = QVBoxLayout(self.batch_group)
+        batch_layout.setContentsMargins(8, 8, 8, 8)
+        self.batch_table = QTableWidget(0, 3)
+        self.batch_table.setHorizontalHeaderLabels(["文件", "状态", "结果"])
+        self.batch_table.verticalHeader().setVisible(False)
+        self.batch_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.batch_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.batch_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.batch_table.setMinimumHeight(90)
+        self.batch_table.setMaximumHeight(110)
+        batch_header = self.batch_table.horizontalHeader()
+        batch_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        batch_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        batch_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.batch_table.setColumnWidth(1, 90)
+        self.batch_table.cellDoubleClicked.connect(self._open_batch_row)
+        batch_layout.addWidget(self.batch_table)
+        batch_actions = QHBoxLayout()
+        self.btn_remove_batch = QPushButton("移除选中")
+        self.btn_remove_batch.clicked.connect(self.remove_selected_batch)
+        self.btn_clear_batch = QPushButton("清空队列")
+        self.btn_clear_batch.clicked.connect(self.clear_batch)
+        batch_actions.addWidget(self.btn_remove_batch)
+        batch_actions.addWidget(self.btn_clear_batch)
+        batch_actions.addStretch(1)
+        batch_layout.addLayout(batch_actions)
+        self.batch_group.setVisible(False)
+        left_layout.addWidget(self.batch_group)
 
         controls = QHBoxLayout()
         self.btn_start = QPushButton("开始分析")
@@ -328,7 +397,7 @@ class MainWindow(QMainWindow):
         file_menu = self.menuBar().addMenu("文件")
         open_action = QAction("选择文件…", self)
         open_action.setShortcut("Ctrl+O")
-        open_action.triggered.connect(self.choose_file)
+        open_action.triggered.connect(self.choose_files)
         quit_action = QAction("退出", self)
         quit_action.triggered.connect(self.close)
         file_menu.addAction(open_action)
@@ -433,30 +502,160 @@ class MainWindow(QMainWindow):
             self.device_label.setText("设备：未知")
             self._log("WARN", f"设备检测失败：{exc}")
 
-    def choose_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
+    def choose_files(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "选择音乐文件",
+            "选择音乐文件（可多选）",
             str(Path.home()),
             "音频文件 (*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.wma *.aiff *.mp4 *.mkv *.webm)",
         )
-        if path:
-            self.set_file(path)
+        if paths:
+            self.add_files(paths)
+
+    def choose_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "选择音乐文件夹", str(Path.home()))
+        if folder:
+            self.add_files([folder])
+
+    def _collect_audio(self, paths) -> list[Path]:
+        found: list[Path] = []
+        seen: set[str] = set()
+        for item in paths:
+            candidate = Path(item)
+            if candidate.is_dir():
+                iterator = candidate.rglob("*")
+            else:
+                iterator = iter([candidate])
+            for child in iterator:
+                try:
+                    if child.is_file() and child.suffix.lower() in SUPPORTED:
+                        key = os.path.normcase(str(child.resolve()))
+                        if key not in seen:
+                            seen.add(key)
+                            found.append(child.resolve())
+                except OSError:
+                    continue
+        return found
+
+    def add_files(self, paths) -> None:
+        if self.running:
+            self._log("WARN", "分析进行中，暂不添加新文件")
+            return
+        new_files = self._collect_audio(paths)
+        existing = {
+            os.path.normcase(str(entry["path"])) for entry in self.batch_queue
+        }
+        added = []
+        for path in new_files:
+            key = os.path.normcase(str(path))
+            if key in existing:
+                continue
+            existing.add(key)
+            self.batch_queue.append(
+                {"path": path, "status": "pending", "result": ""}
+            )
+            added.append(path)
+        if not added:
+            if new_files:
+                self._log("INFO", "这些文件已经在队列中")
+            return
+        if self.selected_file is None:
+            self.selected_file = added[0]
+        self._log("INFO", f"已加入队列：{len(added)} 首")
+        self._update_queue_ui()
+        self.status_label.setText("文件已加入队列")
 
     def set_file(self, path: str) -> None:
-        candidate = Path(path)
-        if not candidate.exists() or candidate.suffix.lower() not in SUPPORTED:
-            self._log("WARN", f"不支持的文件：{candidate.name}")
+        self.add_files([path])
+
+    def _update_queue_ui(self) -> None:
+        count = len(self.batch_queue)
+        self.batch_group.setVisible(count > 1 or self.batch_active)
+        self._refresh_batch_table()
+        if count == 0:
+            self.file_label.setText("未选择文件")
+            self.selected_file = None
+        elif count == 1:
+            path = self.batch_queue[0]["path"]
+            self.selected_file = path
+            try:
+                size_mb = path.stat().st_size / (1024 * 1024)
+                self.file_label.setText(f"{path.name}  ·  {size_mb:.1f} MB")
+            except OSError:
+                self.file_label.setText(path.name)
+        else:
+            self.selected_file = self.batch_queue[0]["path"]
+            self.file_label.setText(f"{count} 首歌曲排队")
+        self.btn_start.setText(
+            f"开始批量分析（{count}）" if count > 1 else "开始分析"
+        )
+        self.btn_start.setEnabled(not self.running and count > 0)
+        self.btn_pick_files.setEnabled(not self.running)
+        self.btn_pick_folder.setEnabled(not self.running)
+        self.btn_clear_batch.setEnabled(not self.running and count > 0)
+        self.btn_remove_batch.setEnabled(not self.running and count > 0)
+
+    def _refresh_batch_table(self) -> None:
+        status_labels = {
+            "pending": ("等待中", "#8a91a3"),
+            "running": ("分析中", "#2f5fd0"),
+            "done": ("完成", "#1f8a4c"),
+            "error": ("失败", "#b00020"),
+            "cancel": ("已取消", "#8a91a3"),
+        }
+        self.batch_table.setRowCount(len(self.batch_queue))
+        for row, entry in enumerate(self.batch_queue):
+            path = entry["path"]
+            file_item = QTableWidgetItem(path.name)
+            file_item.setToolTip(str(path))
+            self.batch_table.setItem(row, 0, file_item)
+            text, color = status_labels.get(
+                entry.get("status", "pending"), ("等待中", "#8a91a3")
+            )
+            status_item = QTableWidgetItem(text)
+            status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            status_item.setForeground(QColor(color))
+            self.batch_table.setItem(row, 1, status_item)
+            result = entry.get("result") or ""
+            result_item = QTableWidgetItem(
+                Path(result).parent.name if result else ""
+            )
+            result_item.setToolTip(result)
+            self.batch_table.setItem(row, 2, result_item)
+
+    def _open_batch_row(self, row: int, column: int) -> None:
+        if 0 <= row < len(self.batch_queue):
+            result = self.batch_queue[row].get("result")
+            if result and Path(result).exists():
+                self.open_result_viewer(result)
+            else:
+                self._log("WARN", "这首歌曲还没有可查看的结果")
+
+    def remove_selected_batch(self) -> None:
+        if self.running:
             return
-        self.selected_file = candidate
-        size_mb = candidate.stat().st_size / (1024 * 1024)
-        self.file_label.setText(f"{candidate.name}  ·  {size_mb:.1f} MB")
-        self.btn_start.setEnabled(not self.running)
-        self.status_label.setText("文件已选择")
-        self._log("INFO", f"选择文件：{candidate}")
+        row = self.batch_table.currentRow()
+        if row < 0 or row >= len(self.batch_queue):
+            return
+        removed = self.batch_queue.pop(row)
+        self._log("INFO", f"已从队列移除：{removed['path'].name}")
+        self._update_queue_ui()
+
+    def clear_batch(self) -> None:
+        if self.running:
+            return
+        self.batch_queue.clear()
+        self.selected_file = None
+        self._update_queue_ui()
+        self._log("INFO", "批量队列已清空")
 
     def start_analysis(self) -> None:
-        if self.running or not self.selected_file:
+        if self.running:
+            return
+        files = [entry["path"] for entry in self.batch_queue]
+        if not files and self.selected_file:
+            files = [self.selected_file]
+        if not files:
             return
         self.cfg = load_config()
         pipeline_cfg = self.cfg.get("pipeline", {})
@@ -483,26 +682,80 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "输出目录不可用", str(exc))
             return
 
+        self._output_root = output_root
+        self.batch_files = [Path(path) for path in files]
+        self.batch_active = len(files) > 1
+        self.batch_index = 0
+        self.batch_cancelled = False
+        self._current_file = None
+        for entry in self.batch_queue:
+            entry["status"] = "pending"
+            entry["result"] = ""
+        self.result_path = None
+        self.report_path = None
+        self.workdir = None
+        self._clear_log_entries()
+        self._log("INFO", "=" * 48)
+        self._log(
+            "INFO",
+            f"开始{'批量' if self.batch_active else ''}分析：{len(self.batch_files)} 首",
+        )
+        self._log("INFO", f"输出目录：{output_root}")
+        self.out_label.setText(f"输出：{output_root}")
+        self.btn_open_out.setEnabled(False)
+        self.btn_open_report.setEnabled(False)
+        self._update_queue_ui()
+        self._start_current_file()
+
+    def _entry_for(self, file: Path | None) -> dict | None:
+        if file is None:
+            return None
+        key = os.path.normcase(str(Path(file).resolve()))
+        for entry in self.batch_queue:
+            if os.path.normcase(str(entry["path"])) == key:
+                return entry
+        return None
+
+    def _start_current_file(self) -> None:
+        if self.batch_cancelled:
+            self._finish_batch()
+            return
+        if self.batch_index >= len(self.batch_files):
+            self._finish_batch()
+            return
+        file = self.batch_files[self.batch_index]
+        self._current_file = file
+        self.selected_file = file
+        self._finished_handled = False
+        entry = self._entry_for(file)
+        if entry:
+            entry["status"] = "running"
+            entry["result"] = ""
         self.result_path = None
         self.report_path = None
         self.workdir = None
         self._reset_stages()
-        self._clear_log_entries()
-        self._log("INFO", "=" * 48)
-        self._log("INFO", f"开始分析：{self.selected_file.name}")
-        self._log("INFO", f"输出目录：{output_root}")
-        self.workdir = None
+        prefix = (
+            f"[{self.batch_index + 1}/{len(self.batch_files)}] "
+            if self.batch_active
+            else ""
+        )
+        self._log("INFO", "-" * 40)
+        self._log("INFO", f"{prefix}开始：{file.name}")
+        self.status_label.setText(f"{prefix}分析中")
         self.btn_open_out.setEnabled(False)
         self.btn_open_report.setEnabled(False)
-        self.out_label.setText(f"输出：{output_root}")
 
+        output_root = self._output_root or Path(
+            self.cfg["pipeline"].get("output_dir") or (ROOT / "outputs")
+        )
         cmd = [
             sys.executable,
             "-u",
             "-m",
             "app.runner",
             "--input",
-            str(self.selected_file),
+            str(file),
             "--outdir",
             str(output_root),
             "--config",
@@ -527,16 +780,55 @@ class MainWindow(QMainWindow):
         self.btn_start.setEnabled(False)
         self.btn_cancel.setEnabled(True)
         self.btn_settings.setEnabled(False)
-        self.status_label.setText("分析中")
         self._started_at = time.time()
         self.elapsed_label.setText("耗时 00:00")
         self.timer.start()
+        self._update_queue_ui()
+
+    def _finish_batch(self, exit_code: int = 0, success: bool = False) -> None:
+        self.timer.stop()
+        self.running = False
+        self.batch_active = False
+        self.btn_cancel.setEnabled(False)
+        self.btn_settings.setEnabled(True)
+        total = len(self.batch_files)
+        if self.batch_cancelled:
+            for entry in self.batch_queue:
+                if entry.get("status") in ("pending", "running"):
+                    entry["status"] = "cancel"
+            self.status_label.setText("批量已取消" if total > 1 else "已取消")
+            self._log("WARN", "分析已取消")
+        else:
+            done = sum(1 for entry in self.batch_queue if entry.get("status") == "done")
+            failed = sum(1 for entry in self.batch_queue if entry.get("status") == "error")
+            if total > 1:
+                self.status_label.setText(f"批量完成：{done}/{total}")
+                self._log(
+                    "INFO",
+                    f"批量分析结束：完成 {done}，失败 {failed}，共 {total}",
+                )
+            elif success:
+                self.status_label.setText("完成")
+                self._log("INFO", "分析完成")
+            else:
+                self.status_label.setText(f"失败（退出码 {exit_code}）")
+                self._log("ERROR", f"分析进程退出码 {exit_code}")
+        self._current_file = None
+        self._update_queue_ui()
+        if self.result_path and self.result_path.exists():
+            self.btn_open_out.setEnabled(True)
+            self.btn_open_report.setEnabled(True)
 
     def cancel_analysis(self) -> None:
         if not self.running:
             return
+        self.batch_cancelled = True
         self._log("WARN", "用户取消分析")
         self.status_label.setText("取消中")
+        entry = self._entry_for(self._current_file)
+        if entry:
+            entry["status"] = "cancel"
+            self._refresh_batch_table()
         self.process.kill()
         for row, (stage_id, _) in enumerate(STAGES):
             item = self.table.item(row, 1)
@@ -648,6 +940,9 @@ class MainWindow(QMainWindow):
             self._log("INFO", "流水线结束")
 
     def _on_finished(self, exit_code: int, exit_status) -> None:
+        if self._finished_handled:
+            return
+        self._finished_handled = True
         self._on_stdout()
         self._on_stderr()
         if self._stdout_buf.strip():
@@ -657,29 +952,46 @@ class MainWindow(QMainWindow):
             self._log("RAW", self._stderr_buf.strip())
             self._stderr_buf = ""
         self.timer.stop()
-        self.running = False
-        self.btn_start.setEnabled(self.selected_file is not None)
-        self.btn_cancel.setEnabled(False)
-        self.btn_settings.setEnabled(True)
-        if exit_code == 0:
-            self.status_label.setText("完成")
-            self._log("INFO", "分析完成")
-        else:
-            self.status_label.setText(f"失败（退出码 {exit_code}）")
-            self._log("ERROR", f"分析进程退出码 {exit_code}")
-        if self.result_path and self.result_path.exists():
-            self.btn_open_out.setEnabled(True)
-            self.btn_open_report.setEnabled(True)
+
+        success = (
+            exit_code == 0
+            and self.result_path is not None
+            and self.result_path.exists()
+        )
+        entry = self._entry_for(self._current_file)
+        if entry:
+            if self.batch_cancelled:
+                entry["status"] = "cancel"
+            else:
+                entry["status"] = "done" if success else "error"
+            entry["result"] = str(self.result_path) if success else ""
+        self._refresh_batch_table()
+
+        total = len(self.batch_files)
+        index = self.batch_index + 1
+        if self.batch_active:
+            if success:
+                self._log("INFO", f"[{index}/{total}] 完成")
+            else:
+                self._log("ERROR", f"[{index}/{total}] 失败（退出码 {exit_code}）")
+
+        if self.batch_cancelled:
+            self._finish_batch(exit_code, success)
+            return
+        if self.batch_active and self.batch_index + 1 < total:
+            self.batch_index += 1
+            self._log(
+                "INFO",
+                f"准备下一首：{self.batch_files[self.batch_index].name}",
+            )
+            QTimer.singleShot(250, self._start_current_file)
+            return
+        self._finish_batch(exit_code, success)
 
     def _on_process_error(self, error) -> None:
         self._log("ERROR", f"进程错误：{error}")
         if error == QProcess.ProcessError.FailedToStart:
-            self.running = False
-            self.timer.stop()
-            self.btn_start.setEnabled(self.selected_file is not None)
-            self.btn_cancel.setEnabled(False)
-            self.btn_settings.setEnabled(True)
-            self.status_label.setText("启动失败")
+            self._on_finished(1, None)
 
     def _tick(self) -> None:
         elapsed = int(time.time() - self._started_at)
