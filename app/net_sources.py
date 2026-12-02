@@ -40,6 +40,8 @@ CANDIDATES = {
     ],
     "torch_cuda": [
         ("official", "https://download.pytorch.org/whl/cu128"),
+        ("nju", "https://mirrors.nju.edu.cn/pytorch/whl/cu128"),
+        ("sjtu", "https://mirror.sjtu.edu.cn/pytorch-wheels/cu128"),
         ("aliyun", "https://mirrors.aliyun.com/pytorch-wheels/cu128"),
     ],
 }

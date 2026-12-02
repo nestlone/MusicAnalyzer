@@ -8,17 +8,41 @@ echo ============================================================
 echo   Music Analyzer - one-click setup
 echo ============================================================
 
-where py >nul 2>nul
-if %errorlevel%==0 (
-  set "PY=py -3"
-) else (
+set "PY="
+call :try_py 3.13
+if not defined PY call :try_py 3.12
+if not defined PY call :try_py 3.11
+if not defined PY call :try_py 3.10
+if not defined PY call :try_py 3.14
+if not defined PY (
   where python >nul 2>nul
+  if not errorlevel 1 set "PY=python"
+)
+if not defined PY (
+  echo [ERROR] Python 3.10-3.14 x64 not found.
+  echo Install 64-bit Python 3.13 from https://www.python.org/downloads/windows/
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+%PY% -c "import sys,struct; raise SystemExit(0 if (3,10)<=sys.version_info[:2]<=(3,14) and struct.calcsize('P')*8==64 else 1)" >nul 2>nul
+if errorlevel 1 (
+  echo [ERROR] Unsupported Python:
+  %PY% --version
+  %PY% -c "import struct; print('bits:', struct.calcsize('P')*8)"
+  echo Install 64-bit Python 3.13 and rerun setup.bat.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+echo [0/6] Python:
+%PY% --version
+%PY% -c "import struct; print('  bits:', struct.calcsize('P')*8)"
+
+if exist ".venv\Scripts\python.exe" (
+  ".venv\Scripts\python.exe" -c "import sys,struct; raise SystemExit(0 if (3,10)<=sys.version_info[:2]<=(3,14) and struct.calcsize('P')*8==64 else 1)" >nul 2>nul
   if errorlevel 1 (
-    echo [ERROR] Python not found. Install Python 3.10+ first.
-    if not defined NOPAUSE pause
-    exit /b 1
+    echo   Existing .venv uses unsupported Python; recreating...
+    rmdir /s /q .venv
   )
-  set "PY=python"
 )
 
 echo [0/6] Probing download mirrors...
@@ -62,11 +86,17 @@ if errorlevel 1 (
 where nvidia-smi >nul 2>nul
 if %errorlevel%==0 (
   echo [4/6] NVIDIA GPU detected. Installing PyTorch CUDA 12.8 build...
-  "%VPY%" -m pip install torch torchaudio --index-url %TORCH_INDEX%
-  if errorlevel 1 (
-    echo   [WARN] Torch mirror failed, retrying official...
-    "%VPY%" -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
-    if errorlevel 1 goto :fail
+  set "TORCH_OK="
+  call :try_torch "%TORCH_INDEX%"
+  if not defined TORCH_OK call :try_torch "https://mirrors.nju.edu.cn/pytorch/whl/cu128"
+  if not defined TORCH_OK call :try_torch "https://mirror.sjtu.edu.cn/pytorch-wheels/cu128"
+  if not defined TORCH_OK call :try_torch "https://download.pytorch.org/whl/cu128"
+  if not defined TORCH_OK (
+    echo [ERROR] PyTorch CUDA wheel is unavailable for this Python.
+    "%VPY%" --version
+    "%VPY%" -c "import struct; print('bits:', struct.calcsize('P')*8)"
+    echo Install 64-bit Python 3.13 and rerun setup.bat.
+    goto :fail
   )
 ) else (
   echo [4/6] No NVIDIA GPU detected. Installing CPU PyTorch...
@@ -122,3 +152,14 @@ echo [ERROR] Setup failed. Check the message above.
 echo Tip: set TORCH_INDEX or PIP_INDEX_URL manually if a mirror is unavailable.
 if not defined NOPAUSE pause
 exit /b 1
+
+:try_py
+py -%~1 -c "import sys,struct; raise SystemExit(0 if struct.calcsize('P')*8==64 else 1)" >nul 2>nul
+if not errorlevel 1 set "PY=py -%~1"
+exit /b 0
+
+:try_torch
+echo   Trying torch index: %~1
+"%VPY%" -m pip install torch torchaudio --index-url "%~1"
+if not errorlevel 1 set "TORCH_OK=1"
+exit /b 0

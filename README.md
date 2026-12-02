@@ -45,7 +45,7 @@ git push origin main --tags
 
 ## 安装
 
-需要 Python 3.10+（本机为 3.13），并安装 ffmpeg/ffprobe 到 PATH。
+需要 64 位 Python 3.10-3.14（推荐 3.13）。`setup.bat` 会自动选择已安装的 3.13/3.12/3.11/3.10/3.14；不会使用不受支持的版本。ffmpeg/ffprobe 会自动安装。
 
 **一键安装（推荐）：**
 
@@ -60,7 +60,8 @@ setup.bat
 - 检测 NVIDIA 驱动；有 GPU 时安装 **PyTorch CUDA 12.8**（RTX 50 系列需要）
 - 无 GPU 时安装 CPU 版 PyTorch
 - 安装 Demucs
-- 打印 `torch` 版本、CUDA 是否可用、GPU 名称和显存
+- 打印 Python 版本、`torch` 版本、CUDA 是否可用、GPU 名称和显存
+- torch 安装失败时会依次尝试官方、南大、交大镜像；仍失败会提示安装 64 位 Python 3.13
 
 **手动安装：**
 
@@ -167,7 +168,7 @@ run.log
 
 - pip：官方 PyPI / 清华 / 阿里 / 腾讯
 - HuggingFace：官方 / hf-mirror
-- PyTorch CUDA 12.8：官方 / 阿里 pytorch-wheels
+- PyTorch CUDA 12.8：官方 / 南京大学 / 上海交大 / 阿里 pytorch-wheels
 
 GUI 运行时同样会自动选择 HuggingFace 源（Demucs 权重、可选情感模型），
 也可以在“设置 → 分析选项 → 下载源”中选择：
