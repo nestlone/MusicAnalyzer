@@ -609,6 +609,10 @@ namespace MusicAnalyzerLauncher
             psi.WorkingDirectory = home;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
+            string tools = Path.Combine(home, "tools", "ffmpeg", "bin");
+            if (Directory.Exists(tools))
+                psi.EnvironmentVariables["PATH"] = tools + ";" +
+                    (Environment.GetEnvironmentVariable("PATH") ?? "");
             psi.RedirectStandardOutput = true;
             psi.RedirectStandardError = true;
             psi.StandardOutputEncoding = Encoding.UTF8;
@@ -651,6 +655,10 @@ namespace MusicAnalyzerLauncher
             psi.WorkingDirectory = home;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
+            string tools = Path.Combine(home, "tools", "ffmpeg", "bin");
+            if (Directory.Exists(tools))
+                psi.EnvironmentVariables["PATH"] = tools + ";" +
+                    (Environment.GetEnvironmentVariable("PATH") ?? "");
             Process.Start(psi);
             Log("已启动 Music Analyzer");
             SetStatus("已启动");
@@ -714,11 +722,13 @@ namespace MusicAnalyzerLauncher
 
         private void CheckFfmpeg()
         {
-            if (string.IsNullOrEmpty(Where("ffmpeg")))
+            string local = Path.Combine(home, "tools", "ffmpeg", "bin", "ffmpeg.exe");
+            if (!string.IsNullOrEmpty(Where("ffmpeg")) || File.Exists(local))
             {
-                Log("警告: 未找到 ffmpeg，请安装 ffmpeg 并加入 PATH");
-                SetStatus("环境已就绪，但缺少 ffmpeg");
+                Log("ffmpeg 已就绪");
+                return;
             }
+            Log("未找到 ffmpeg；应用启动后会自动下载到 tools\\ffmpeg");
         }
 
         private bool SetupNeeded()

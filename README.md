@@ -25,7 +25,7 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 - 启动 GUI
 - 以后每次启动自动检查 GitHub Release 更新；有新版本时下载并校验 SHA-256，保留 `.venv`、`config.json` 和 `outputs`
 
-前置条件：Python 3.10+ 和 ffmpeg/ffprobe（启动器会检测 Python，缺失时提示下载地址）。
+前置条件：Python 3.10+。ffmpeg/ffprobe 缺失时会自动下载到安装目录的 `toolsfmpegin`（约 120MB）。
 
 便携模式：把启动器放在一个目录，并在旁边创建空文件 `portable.flag`，安装目录就变成启动器所在目录。
 
@@ -175,6 +175,7 @@ GUI 运行时同样会自动选择 HuggingFace 源（Demucs 权重、可选情�
 ## 自动下载与设备识别
 
 - **Python 依赖不会自动安装**，需要先运行 `setup.bat` 或手动 pip。
+- **ffmpeg/ffprobe 会自动安装**：检测不到时下载到 `tools/ffmpeg/bin`，并自动加入当前进程 PATH；不再要求系统 PATH。
 - **Demucs 模型权重会自动下载**（首次分轨时，走 HF 镜像）。
 - **可选人声情感模型**在设置中启用后会自动从 HuggingFace 下载。
 - **RoFormer** 需要先安装 `audio-separator`，模型文件由该工具下载。

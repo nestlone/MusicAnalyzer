@@ -87,9 +87,16 @@ if errorlevel 1 (
 )
 
 echo [6/6] Checking ffmpeg...
+if exist "%~dp0tools\ffmpeg\bin\ffmpeg.exe" set "PATH=%~dp0tools\ffmpeg\bin;%PATH%"
 where ffmpeg >nul 2>nul
 if errorlevel 1 (
-  echo   [WARN] ffmpeg not found in PATH. Install it before analyzing audio.
+  echo   Downloading ffmpeg/ffprobe...
+  "%VPY%" -m app.ffmpeg_tools --install
+  if exist "%~dp0tools\ffmpeg\bin\ffmpeg.exe" set "PATH=%~dp0tools\ffmpeg\bin;%PATH%"
+)
+where ffmpeg >nul 2>nul
+if errorlevel 1 (
+  echo   [WARN] ffmpeg auto install failed. Put ffmpeg.exe/ffprobe.exe in tools\ffmpeg\bin
 ) else (
   echo   ffmpeg found.
 )

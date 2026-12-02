@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QTimer, Signal
+from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app import ffmpeg_tools
 from app.config import CONFIG_PATH, load_config
 from gui.settings_dialog import SettingsDialog
 from gui.styles import APP_QSS
@@ -161,6 +162,21 @@ class DropZone(QFrame):
         super().mousePressEvent(event)
 
 
+class FfmpegInstallThread(QThread):
+    progress = Signal(int)
+    log = Signal(str)
+    done = Signal(bool, str)
+
+    def run(self) -> None:
+        try:
+            ok = ffmpeg_tools.install(
+                progress=self.progress.emit, log=self.log.emit
+            )
+            self.done.emit(ok, "" if ok else "未完成")
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit(False, str(exc))
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -185,6 +201,8 @@ class MainWindow(QMainWindow):
         self._current_file: Path | None = None
         self._output_root: Path | None = None
         self._finished_handled = False
+        self.ffmpeg_thread: FfmpegInstallThread | None = None
+        self.ffmpeg_ready = False
 
         self.setWindowTitle("Music Analyzer · 音乐分析流水线")
         self.resize(1240, 880)
@@ -205,6 +223,7 @@ class MainWindow(QMainWindow):
         self._log("INFO", "程序已启动")
         self._check_dependencies()
         self._detect_device()
+        self._ensure_ffmpeg()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -425,9 +444,10 @@ class MainWindow(QMainWindow):
         help_menu.addAction(about_action)
 
     def _check_dependencies(self) -> None:
+        ffmpeg_tools.ensure_path()
         checks = [
-            ("ffmpeg", shutil.which("ffmpeg") is not None, "安装 ffmpeg 并加入 PATH"),
-            ("ffprobe", shutil.which("ffprobe") is not None, "安装 ffmpeg 并加入 PATH"),
+            ("ffmpeg", ffmpeg_tools.find_ffmpeg() is not None, "自动安装或把 ffmpeg 加入 PATH"),
+            ("ffprobe", ffmpeg_tools.find_ffprobe() is not None, "自动安装或把 ffmpeg 加入 PATH"),
             ("demucs", importlib.util.find_spec("demucs") is not None, "pip install demucs"),
             ("librosa", importlib.util.find_spec("librosa") is not None, "pip install librosa"),
             ("soundfile", importlib.util.find_spec("soundfile") is not None, "pip install soundfile"),
@@ -501,6 +521,48 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             self.device_label.setText("设备：未知")
             self._log("WARN", f"设备检测失败：{exc}")
+
+    def _ensure_ffmpeg(self) -> None:
+        ffmpeg_tools.ensure_path()
+        if ffmpeg_tools.is_available():
+            self.ffmpeg_ready = True
+            return
+        self.ffmpeg_ready = False
+        self._log(
+            "WARN",
+            "未找到 ffmpeg/ffprobe，开始自动下载到 tools/ffmpeg ...",
+        )
+        self.status_label.setText("下载 ffmpeg…")
+        self.ffmpeg_thread = FfmpegInstallThread(self)
+        self.ffmpeg_thread.progress.connect(self._on_ffmpeg_progress)
+        self.ffmpeg_thread.log.connect(lambda message: self._log("INFO", message))
+        self.ffmpeg_thread.done.connect(self._on_ffmpeg_done)
+        self.ffmpeg_thread.start()
+
+    def _on_ffmpeg_progress(self, percent: int) -> None:
+        self.status_label.setText(f"下载 ffmpeg… {percent}%")
+        self.overall.setValue(percent)
+
+    def _on_ffmpeg_done(self, ok: bool, error: str) -> None:
+        self.ffmpeg_thread = None
+        if ok:
+            ffmpeg_tools.ensure_path()
+            self.ffmpeg_ready = True
+            self.overall.setValue(0)
+            self.status_label.setText("ffmpeg 已就绪")
+            self._log("INFO", "ffmpeg/ffprobe 自动安装完成")
+        else:
+            self.ffmpeg_ready = False
+            self.overall.setValue(0)
+            self.status_label.setText("ffmpeg 安装失败")
+            self._log("ERROR", f"ffmpeg 自动安装失败：{error}")
+            QMessageBox.warning(
+                self,
+                "ffmpeg 安装失败",
+                "自动下载 ffmpeg 失败。\n\n"
+                "可以手动把 ffmpeg.exe 和 ffprobe.exe 放到：\n"
+                + str(ffmpeg_tools.BIN_DIR),
+            )
 
     def choose_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
@@ -671,9 +733,20 @@ class MainWindow(QMainWindow):
                 "或在设置中勾选“分轨失败时使用原曲继续”。",
             )
             return
-        if not shutil.which("ffmpeg"):
-            QMessageBox.critical(self, "缺少 ffmpeg", "未找到 ffmpeg，请安装并加入 PATH。")
+        if not ffmpeg_tools.is_available():
+            if self.ffmpeg_thread is not None and self.ffmpeg_thread.isRunning():
+                QMessageBox.information(
+                    self, "正在安装 ffmpeg", "ffmpeg 正在自动下载，请稍候再开始分析。"
+                )
+            else:
+                QMessageBox.critical(
+                    self,
+                    "缺少 ffmpeg",
+                    "ffmpeg 自动安装未完成。\n请重试，或把 ffmpeg.exe/ffprobe.exe 放到：\n"
+                    + str(ffmpeg_tools.BIN_DIR),
+                )
             return
+        ffmpeg_tools.ensure_path()
 
         output_root = Path(pipeline_cfg.get("output_dir") or (ROOT / "outputs"))
         try:
@@ -770,6 +843,7 @@ class MainWindow(QMainWindow):
         env.insert("PYTHONUNBUFFERED", "1")
         env.insert("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
         env.insert("HF_ENDPOINT", self._resolve_hf_endpoint())
+        env.insert("PATH", os.environ.get("PATH", ""))
         self.process.setProcessEnvironment(env)
         self.process.setWorkingDirectory(str(ROOT))
         self._stdout_buf = ""

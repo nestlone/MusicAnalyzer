@@ -8,15 +8,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import ffmpeg_tools
+
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def ffmpeg() -> str | None:
-    return shutil.which("ffmpeg")
+    ffmpeg_tools.ensure_path()
+    return ffmpeg_tools.find_ffmpeg()
 
 
 def ffprobe() -> str | None:
-    return shutil.which("ffprobe")
+    ffmpeg_tools.ensure_path()
+    return ffmpeg_tools.find_ffprobe()
 
 
 def probe_duration(path: str | Path) -> float:

@@ -6,7 +6,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import audio
+from . import audio, ffmpeg_tools
 from .config import load_config, redacted_config
 from .events import Emitter
 from .soniox import LINE_MERGE_VERSION
@@ -157,6 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
+    ffmpeg_tools.ensure_path()
     parser = argparse.ArgumentParser(description="音乐分析流水线")
     parser.add_argument("--input", required=True, help="音频文件")
     parser.add_argument("--outdir", default=None, help="输出根目录")
