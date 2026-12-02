@@ -419,14 +419,22 @@ namespace MusicAnalyzerLauncher
                 info.ZipUrl = baseUrl + "MusicAnalyzer.zip";
                 info.SumsUrl = baseUrl + "SHA256SUMS.txt";
                 info.ZipSha256 = hash;
+                string version = null;
                 try
                 {
-                    info.Tag = client.DownloadString(baseUrl + "VERSION").Trim();
+                    version = client.DownloadString(baseUrl + "version.txt").Trim();
                 }
                 catch
                 {
-                    info.Tag = "latest";
+                    try
+                    {
+                        version = client.DownloadString(baseUrl + "VERSION").Trim();
+                    }
+                    catch
+                    {
+                    }
                 }
+                info.Tag = string.IsNullOrEmpty(version) ? "latest" : version;
                 return info;
             }
         }

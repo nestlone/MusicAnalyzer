@@ -19,6 +19,7 @@ jobs:
         shell: pwsh
         run: |
           git archive --format=zip --output=MusicAnalyzer.zip HEAD
+          Copy-Item VERSION version.txt
           $lines = @()
           $zipHash = (Get-FileHash MusicAnalyzer.zip -Algorithm SHA256).Hash.ToLower()
           $lines += "$zipHash  MusicAnalyzer.zip"
@@ -37,4 +38,5 @@ jobs:
             MusicAnalyzerSetup.exe
             SHA256SUMS.txt
             VERSION
+            version.txt
           generate_release_notes: true
