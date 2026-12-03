@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 
 from app import ffmpeg_tools
 from app.config import CONFIG_PATH, load_config
+from gui.help_dialogs import ContactDialog, VersionInfoDialog
 from gui.settings_dialog import SettingsDialog
 from gui.styles import APP_QSS
 
@@ -209,6 +210,8 @@ class MainWindow(QMainWindow):
         self.ffmpeg_thread: FfmpegInstallThread | None = None
         self.ffmpeg_ready = False
         self.results_window = None
+        self.version_dialog = None
+        self.contact_dialog = None
 
         self.setWindowTitle("Music Analyzer · 音乐分析流水线")
         self.resize(1240, 880)
@@ -454,7 +457,13 @@ class MainWindow(QMainWindow):
         help_menu = self.menuBar().addMenu("帮助")
         about_action = QAction("关于", self)
         about_action.triggered.connect(self.show_about)
+        version_action = QAction("版本信息…", self)
+        version_action.triggered.connect(self.show_version_info)
+        contact_action = QAction("联系我们…", self)
+        contact_action.triggered.connect(self.show_contact)
         help_menu.addAction(about_action)
+        help_menu.addAction(version_action)
+        help_menu.addAction(contact_action)
 
     def _check_dependencies(self) -> None:
         ffmpeg_tools.ensure_path()
@@ -1236,6 +1245,24 @@ class MainWindow(QMainWindow):
             self._log("INFO", "设置已保存")
             self.out_label.setText(f"输出：{self.cfg['pipeline'].get('output_dir', '')}")
 
+    def _show_help_dialog(self, attribute: str, dialog_type) -> None:
+        dialog = getattr(self, attribute)
+        if dialog is not None:
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        dialog = dialog_type(ROOT, self) if attribute == "version_dialog" else dialog_type(self)
+        setattr(self, attribute, dialog)
+        dialog.finished.connect(lambda _result, key=attribute: setattr(self, key, None))
+        dialog.finished.connect(dialog.deleteLater)
+        dialog.open()
+
+    def show_version_info(self) -> None:
+        self._show_help_dialog("version_dialog", VersionInfoDialog)
+
+    def show_contact(self) -> None:
+        self._show_help_dialog("contact_dialog", ContactDialog)
+
     def show_about(self) -> None:
         QMessageBox.about(
             self,
@@ -1258,4 +1285,9 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.process.kill()
+        for dialog in (self.version_dialog, self.contact_dialog):
+            if dialog is not None:
+                if isinstance(dialog, VersionInfoDialog):
+                    dialog._cancel_check()
+                dialog.close()
         event.accept()

@@ -264,6 +264,54 @@ def test_result_dynamic_tracks_structure_and_reload(tmp_path, app, monkeypatch):
         app.processEvents()
 
 
+def test_help_menu_version_and_contact_dialogs(tmp_path, app, monkeypatch):
+    from PySide6.QtCore import QVersionNumber
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QMenu
+    from gui.help_dialogs import _parse_version, _read_local_version
+    from gui.main_window import MainWindow
+
+    assert _parse_version("0.10.0") == QVersionNumber(0, 10, 0)
+    assert QVersionNumber.compare(_parse_version("0.10.0"), _parse_version("0.9.0")) > 0
+    assert _parse_version("v0.3.1", allow_prefix=True) == QVersionNumber(0, 3, 1)
+    assert _parse_version("v0.3.1") is None
+    assert _parse_version("0.3.1-beta") is None
+    (tmp_path / "VERSION").write_text("0.3.0\n", encoding="utf-8")
+    assert _read_local_version(tmp_path) == ("0.3.0", QVersionNumber(0, 3, 0))
+
+    for method in ("_check_dependencies", "_detect_device", "_ensure_ffmpeg"):
+        monkeypatch.setattr(MainWindow, method, lambda self: None)
+    window = MainWindow()
+    try:
+        window.show()
+        assert QTest.qWaitForWindowExposed(window)
+        help_menu = next(menu for menu in window.menuBar().findChildren(QMenu) if menu.title() == "帮助")
+        assert [action.text() for action in help_menu.actions()] == ["关于", "版本信息…", "联系我们…"]
+        window.show_version_info()
+        version = window.version_dialog
+        assert version.current_label.text() == "当前版本：0.3.1"
+        assert version._reply is None
+        window.show_version_info()
+        assert window.version_dialog is version
+        version.close()
+        app.processEvents()
+        assert window.version_dialog is None
+
+        opened = []
+        monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toString()) or True)
+        window.show_contact()
+        contact = window.contact_dialog
+        assert contact.email_label.text() == "nestlone@nestlone.com"
+        contact.copy_email()
+        assert app.clipboard().text() == "nestlone@nestlone.com"
+        contact.open_email()
+        assert opened == ["mailto:nestlone@nestlone.com"]
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
 def test_gui_settings_stage_defaults_and_save(app, monkeypatch):
     from gui.settings_dialog import SettingsDialog
     import gui.settings_dialog as settings
