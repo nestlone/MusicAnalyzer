@@ -72,9 +72,12 @@ def run_worker(ctx, stage_id: str, task: dict, timeout: int = 86400) -> dict:
             "cancel_file": str(ctx.cancel_file) if ctx.cancel_file else None,
             "downloads": ctx.cfg.get("downloads", {})}
     atomic_write_json(task_path, task)
-    python = str(ctx.pipeline_cfg.get("model_python") or sys.executable)
-    if not Path(python).is_file():
+    python = Path(ctx.pipeline_cfg.get("model_python") or sys.executable)
+    if os.name == "nt" and python.name.lower() == "pythonw.exe":
+        python = python.with_name("python.exe")
+    if not python.is_file():
         raise RuntimeError(f"模型 Python 不存在：{python}")
+    python = str(python)
 
     def on_line(line):
         if not line.startswith("MUSIC_ANALYZER_EVENT "):

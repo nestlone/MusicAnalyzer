@@ -92,6 +92,28 @@ class ModelWorkerTests(unittest.TestCase):
         self.assertNotIn('secret', result['error'])
         self.assertNotIn('demucs', result['error'])
 
+    def test_worker_uses_console_python_when_launched_from_pythonw(self):
+        from app import model_runtime
+
+        pythonw = self.root / 'pythonw.exe'
+        python = self.root / 'python.exe'
+        pythonw.touch()
+        python.touch()
+        task = {'kind': 'structure', 'mix_path': str(self.mix)}
+        ctx = SimpleNamespace(dir=lambda stage: self.root, force=False, cancel_file=None,
+                              cfg={}, pipeline_cfg={}, emitter=Mock())
+
+        def fake_stream(cmd, emitter, stage_id, **kwargs):
+            self.assertEqual(cmd[0], str(python))
+            (self.root / 'worker_result.json').write_text(json.dumps({'status': 'done'}), encoding='utf-8')
+            return 0
+
+        with patch.object(model_runtime.sys, 'executable', str(pythonw)), \
+             patch.object(model_runtime.audio, 'run_streamed', side_effect=fake_stream):
+            result = model_runtime.run_worker(ctx, 'structure', task)
+
+        self.assertEqual(result, {'status': 'done'})
+
     def test_worker_diagnostic_is_consumed_locally_by_parent(self):
         from app import model_runtime
         from app.events import Emitter
