@@ -208,7 +208,7 @@ print("application quit stopped index thread")
 
 
 def test_structure_display_merges_adjacent_segments_and_parses_arc_times():
-    from gui.result_window import _merged_structure_segments, _parse_time_range, _structure_label_zh
+    from gui.result_window import _fmt_timeline_time, _merged_structure_segments, _parse_time_range, _structure_label_zh
 
     source = [
         {"start": 1.5, "end": 2.0, "label": "verse"},
@@ -228,6 +228,7 @@ def test_structure_display_merges_adjacent_segments_and_parses_arc_times():
     ]
     assert source[0]["label"] == "verse"
     assert _structure_label_zh("pre-chorus") == "预副歌"
+    assert _fmt_timeline_time(1.5) == "00:01.5"
     assert _parse_time_range("0:30–1:02") == (30.0, 62.0)
     assert _parse_time_range("2:03:04") == (7384.0, 7384.0)
     assert _parse_time_range("not a time") is None
@@ -283,7 +284,21 @@ def test_result_dynamic_tracks_structure_and_reload(tmp_path, app, monkeypatch):
         assert len(window.structure_timeline.emotional_arc) == 2
         assert len(window.structure_timeline.narrative_arc) == 2
         timeline = window.structure_timeline
+        assert timeline.boundary_times == [0.0, 1.0, 2.3, 3.0]
         timeline_left, _, timeline_width = timeline._plot()
+        boundary_x = {timeline._time_x(value, timeline_left, timeline_width)
+                      for value in timeline.boundary_times}
+        segment_x = {timeline._time_x(value, timeline_left, timeline_width)
+                     for segment in window.display_segments
+                     for value in (segment["start"], segment["end"])}
+        assert segment_x <= boundary_x
+        structure_hints = [label for label in window.structure_tab.findChildren(QLabel)
+                           if "情绪曲线为模型估计" in label.text()]
+        assert len(structure_hints) == 1
+        assert "点击图谱" in structure_hints[0].text()
+        assert window.btn_copy_result_path.isEnabled()
+        QTest.mouseClick(window.btn_copy_result_path, Qt.MouseButton.LeftButton)
+        assert app.clipboard().text() == str(path.resolve())
         hover_x = timeline._time_x(0.5, timeline_left, timeline_width)
         timeline.mouseMoveEvent(SimpleNamespace(position=lambda: QPoint(hover_x, 243)))
         assert "故事开始" in timeline.toolTip()
@@ -313,6 +328,12 @@ def test_result_dynamic_tracks_structure_and_reload(tmp_path, app, monkeypatch):
             window.load_result(path)
             assert window.player.source().isEmpty()
             assert window.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
+        alternate_path = tmp_path / "alternate" / "result.json"
+        alternate_path.parent.mkdir()
+        alternate_path.write_text(json.dumps({"filename": "Alternate"}), encoding="utf-8")
+        window.load_result(alternate_path)
+        QTest.mouseClick(window.btn_copy_result_path, Qt.MouseButton.LeftButton)
+        assert app.clipboard().text() == str(alternate_path.resolve())
         app.processEvents()
     finally:
         window.close()

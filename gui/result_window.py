@@ -13,6 +13,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -78,6 +79,15 @@ def _fmt_time(seconds) -> str:
         return "--:--"
     seconds = max(0, int(float(seconds)))
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def _fmt_timeline_time(seconds) -> str:
+    rounded = round(max(0.0, float(seconds)), 1)
+    if rounded.is_integer():
+        return _fmt_time(rounded)
+    minutes = int(rounded // 60)
+    remainder = rounded - minutes * 60
+    return f"{minutes:02d}:{remainder:04.1f}"
 
 
 def _fmt(value, digits=3) -> str:
@@ -319,7 +329,17 @@ class SongTimeline(QWidget):
         ends.extend(_parse_time_range(item.get("time"))[1] for item in self.emotional_arc)
         ends.extend(_parse_time_range(item.get("time"))[1] for item in self.narrative_arc)
         self.duration = max(float(duration or 0), max(ends, default=0))
-        self.setMinimumHeight(352)
+        self.boundary_times = sorted({
+            float(value)
+            for segment in segments
+            for value in (segment.get("start"), segment.get("end"))
+            if isinstance(value, (int, float)) and math.isfinite(value)
+        } | {
+            value
+            for item in self.narrative_arc
+            for value in _parse_time_range(item.get("time"))
+        })
+        self.setMinimumHeight(412)
         self.setMouseTracking(True)
         self.setToolTip("点击图谱，从原曲对应时间播放；情绪为模型估计，音量为原曲短时 RMS")
 
@@ -418,10 +438,28 @@ class SongTimeline(QWidget):
                 painter.drawText(x1 + 6, y + 11, text)
 
         painter.setPen(QColor("#596579"))
-        for fraction in (0, 0.25, 0.5, 0.75, 1):
-            x = self._time_x(duration * fraction, left, width)
-            painter.drawLine(x, story_top + story_h + 4, x, story_top + story_h + 8)
-            painter.drawText(x - 18, 348, _fmt_time(duration * fraction))
+        axis_y = story_top + story_h + 10
+        painter.drawLine(left, axis_y, right, axis_y)
+        times = set(self.boundary_times)
+        times.update(duration * fraction for fraction in (0, 0.25, 0.5, 0.75, 1))
+        label_rows = []
+        font_metrics = painter.fontMetrics()
+        for seconds in sorted(times):
+            x = self._time_x(seconds, left, width)
+            painter.drawLine(x, axis_y - 7, x, axis_y + 7)
+            label = _fmt_timeline_time(seconds)
+            label_width = font_metrics.horizontalAdvance(label)
+            label_x = max(4, min(self.width() - label_width - 4, x - label_width // 2))
+            row = next(
+                (index for index, last_right in enumerate(label_rows)
+                 if label_x > last_right + 4),
+                len(label_rows),
+            )
+            if row == len(label_rows):
+                label_rows.append(label_x + label_width)
+            else:
+                label_rows[row] = label_x + label_width
+            painter.drawText(label_x, axis_y + 27 + row * 18, label)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.duration:
@@ -560,11 +598,15 @@ class ResultWindow(QMainWindow):
         btn_output.clicked.connect(self.open_output)
         btn_json = QPushButton("打开 result.json")
         btn_json.clicked.connect(self.open_json)
+        self.btn_copy_result_path = QPushButton("复制结果路径")
+        self.btn_copy_result_path.setEnabled(False)
+        self.btn_copy_result_path.clicked.connect(self.copy_result_path)
         header.addWidget(self.title_label)
         header.addSpacing(12)
         header.addWidget(self.path_label, 1)
         header.addWidget(btn_output)
         header.addWidget(btn_json)
+        header.addWidget(self.btn_copy_result_path)
         layout.addLayout(header)
 
         self.tabs = QTabWidget()
@@ -709,6 +751,7 @@ class ResultWindow(QMainWindow):
             self.player.setSource(QUrl())
         self.result = data
         self.result_path = path
+        self.btn_copy_result_path.setEnabled(True)
         self.workdir = Path(data.get("workdir") or path.parent)
         self.setWindowTitle(f"分析结果 · {data.get('filename', path.stem)}")
         self.title_label.setText(data.get("filename", path.stem))
@@ -1005,6 +1048,7 @@ class ResultWindow(QMainWindow):
         if old is not None:
             QWidget().setLayout(old)
         layout = QVBoxLayout(self.structure_tab)
+        layout.setSpacing(6)
         structure = self.result.get("structure") or (self.result.get("stages") or {}).get("structure") or {}
         self.segments = structure.get("segments") or []
         self.display_segments = _merged_structure_segments(self.segments)
@@ -1026,10 +1070,13 @@ class ResultWindow(QMainWindow):
         )
         self.structure_timeline.seekRequested.connect(self._play_structure_seconds)
         layout.addWidget(self.structure_timeline)
-        layout.addWidget(QLabel("情绪曲线为模型估计；短时 RMS 表示原曲音量强弱，不等同于情绪。悬停故事节点查看内容，点击图谱定位播放。"))
+        hint = "情绪曲线为模型估计；短时 RMS 表示原曲音量强弱，不等同于情绪。悬停故事节点查看内容。"
+        hint += " 点击图谱，在原曲中定位播放。" if self._mix_id else " 原曲不可用，无法定位播放。"
         if not self.display_segments:
-            layout.addWidget(QLabel("暂无曲式分段结果；图谱仍显示可用的情绪、音量与故事信息。"))
-        layout.addWidget(QLabel("点击图谱，在原曲中定位播放。" if self._mix_id else "原曲不可用，无法定位播放。"))
+            hint += " 暂无曲式分段结果，图谱仍显示可用的情绪、音量与故事信息。"
+        hint_label = QLabel(hint)
+        hint_label.setWordWrap(True)
+        layout.addWidget(hint_label)
 
     def _play_structure_seconds(self, seconds: float) -> None:
         if self._mix_id:
@@ -1241,6 +1288,10 @@ class ResultWindow(QMainWindow):
 
     def open_json(self) -> None:
         _open_path(self.result_path)
+
+    def copy_result_path(self) -> None:
+        if self.btn_copy_result_path.isEnabled():
+            QApplication.clipboard().setText(str(self.result_path))
 
     def open_report_external(self) -> None:
         report = self.workdir / "story" / "report.md"
