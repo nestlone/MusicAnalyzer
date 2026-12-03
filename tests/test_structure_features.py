@@ -29,13 +29,14 @@ class StructureFeaturesTests(unittest.TestCase):
             result = rhythm.run(ctx)
         return result, fallback, beatnet, analyze
 
-    def normalize_structure(self, beat_positions):
+    def normalize_structure(self, beat_positions, *, duration=3., segments=None):
         ctx = types.SimpleNamespace(
-            data={"prepare": {"mix_path": "mix.wav", "duration": 3.}},
+            data={"prepare": {"mix_path": "mix.wav", "duration": duration}},
             pipeline_cfg={}, dir=Mock(return_value=Path("structure")), save_json=Mock())
         output = {"status": "done", "bpm": 120, "beats": [0, .5, 1, 1.5, 2],
                   "downbeats": [0, 2], "beat_positions": beat_positions,
-                  "segments": [{"start": 0, "end": 3, "label": "verse"}]}
+                  "segments": segments if segments is not None else
+                      [{"start": 0, "end": duration, "label": "verse"}]}
         with patch.object(structure, "run_worker", return_value=output):
             result = structure.run(ctx)
         ctx.save_json.assert_called_once_with("structure", result)
@@ -55,6 +56,28 @@ class StructureFeaturesTests(unittest.TestCase):
                 self.assertEqual(result["status"], "partial")
                 self.assertEqual(result["beat_positions"], [])
                 self.assertEqual(result["beats"], [0, .5, 1, 1.5, 2])
+
+    def test_structure_clamps_rounded_segment_end_overshoot(self):
+        result = self.normalize_structure(
+            [1, 2, 3, 4, 1], duration=222.267,
+            segments=[{"start": 209.07, "end": 222.27, "label": "end"}],
+        )
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["segments"][-1]["end"], 222.267)
+
+    def test_structure_rejects_segment_end_beyond_rounding_tolerance(self):
+        result = self.normalize_structure(
+            [1, 2, 3, 4, 1], duration=3.,
+            segments=[{"start": 2., "end": 3.006, "label": "end"}],
+        )
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["segments"], [])
+        result = self.normalize_structure(
+            [1, 2, 3, 4, 1], duration=3.,
+            segments=[{"start": 3.002, "end": 3.004, "label": "invalid"}],
+        )
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["segments"], [])
 
     def test_structure_priority_and_dynamic_stems_without_instruments(self):
         result, fallback, beatnet, analyze = self.run_rhythm(self.context(

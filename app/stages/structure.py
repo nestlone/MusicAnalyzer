@@ -7,6 +7,7 @@ from ..model_runtime import run_worker
 from .base import Context
 
 STAGE_ID = "structure"
+SEGMENT_END_TOLERANCE = 0.005
 
 
 def _times(values, duration: float) -> tuple[list[float], bool]:
@@ -52,10 +53,11 @@ def _segments(values, duration: float) -> tuple[list[dict], bool]:
         except (KeyError, TypeError, ValueError, OverflowError):
             invalid = True
             continue
-        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start or end > duration:
+        if (not math.isfinite(start) or not math.isfinite(end) or start < 0 or start > duration
+                or end <= start or end > duration + SEGMENT_END_TOLERANCE):
             invalid = True
             continue
-        segments.append({"start": start, "end": end, "label": value.get("label")})
+        segments.append({"start": start, "end": min(end, duration), "label": value.get("label")})
     segments.sort(key=lambda segment: segment["start"])
     if any(right["start"] < left["start"] for left, right in zip(segments, segments[1:])):
         invalid = True
