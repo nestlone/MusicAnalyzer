@@ -549,16 +549,16 @@ def test_main_window_song_queue_progress_results_and_log_path(tmp_path, app, mon
         assert window.batch_list.count() == 0
         assert not window.btn_remove_batch.isEnabled()
 
-        workdir = tmp_path / "work"
-        workdir.mkdir()
-        log_path = workdir / "run.log"
+        log_dir = tmp_path / "diagnostics"
+        log_dir.mkdir()
+        log_path = log_dir / ("run-20261203-000000-" + "a" * 32 + ".log")
         log_path.write_text("log", encoding="utf-8")
-        window.workdir = workdir
+        window.log_path = log_path
         window._update_log_path_button()
         assert window.btn_copy_log.isEnabled()
         window.copy_log_path()
         assert app.clipboard().text() == str(log_path)
-        window.workdir = None
+        window.log_path = None
         window._update_log_path_button()
         assert not window.btn_copy_log.isEnabled()
     finally:

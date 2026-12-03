@@ -4,6 +4,7 @@
 __pycache__/
 *.pyc
 config.json
+diagnostics/
 outputs/
 test_output*/
 test_audio.wav

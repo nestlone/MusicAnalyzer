@@ -48,7 +48,9 @@ def probe_duration(path: str | Path) -> float:
         creationflags=CREATE_NO_WINDOW,
     )
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or "ffprobe failed")[-500:])
+        raise subprocess.CalledProcessError(
+            proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+        )
     return float(proc.stdout.strip())
 
 
@@ -87,7 +89,9 @@ def convert(
         creationflags=CREATE_NO_WINDOW,
     )
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr.decode("utf-8", "replace") or "ffmpeg failed")[-800:])
+        raise subprocess.CalledProcessError(
+            proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+        )
     return dst
 
 
@@ -120,7 +124,9 @@ def convert_flac(src: str | Path, dst: str | Path, sample_rate: int = 16000) -> 
         creationflags=CREATE_NO_WINDOW,
     )
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr.decode("utf-8", "replace") or "ffmpeg failed")[-800:])
+        raise subprocess.CalledProcessError(
+            proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+        )
     return dst
 
 
@@ -178,12 +184,44 @@ def run_streamed(
     reader.start()
     deadline = time.monotonic() + timeout if timeout is not None else None
     last_percent = -1
+
+    def handle_line(raw_line):
+        nonlocal last_percent
+        line = raw_line.rstrip()
+        if not line or (on_line is not None and on_line(line)):
+            return
+        if progress_from_percent:
+            match = re.search(r"(\d{1,3})%", line)
+            if match:
+                percent = min(100, int(match.group(1)))
+                if percent != last_percent:
+                    last_percent = percent
+                    emitter.stage(stage_id, "running", 0.1 + 0.8 * percent / 100.0)
+                return
+        emitter.log("INFO", line, stage=stage_id)
+
+    def cleanup_failure(exc, operation):
+        # Diagnostics must never replace the timeout/cancellation being handled.
+        try:
+            emitter.exception(exc, message=f"子进程清理失败：{operation}", stage=stage_id)
+        except BaseException:
+            try:
+                emitter.log("ERROR", f"子进程清理失败：{operation}: {exc!r}", stage=stage_id)
+            except BaseException:
+                pass
+
+    def cleanup_attempt(operation, action):
+        try:
+            return action()
+        except BaseException as exc:
+            cleanup_failure(exc, operation)
+
     try:
         output_closed = False
         while not output_closed or proc.poll() is None:
             check_cancelled(cancel_file)
             if deadline is not None and time.monotonic() >= deadline:
-                raise RuntimeError(f"子进程超时：{' '.join(cmd)}")
+                raise subprocess.TimeoutExpired(cmd, timeout)
             try:
                 raw_line = lines.get(timeout=0.1)
             except queue.Empty:
@@ -191,34 +229,51 @@ def run_streamed(
             if raw_line is None:
                 output_closed = True
                 continue
-            line = raw_line.rstrip()
-            if not line or (on_line is not None and on_line(line)):
-                continue
-            if progress_from_percent:
-                match = re.search(r"(\d{1,3})%", line)
-                if match:
-                    percent = min(100, int(match.group(1)))
-                    if percent != last_percent:
-                        last_percent = percent
-                        emitter.stage(stage_id, "running", 0.1 + 0.8 * percent / 100.0)
-                    continue
-            emitter.log("INFO", line, stage=stage_id)
+            handle_line(raw_line)
         return proc.wait()
     except BaseException:
-        if proc.poll() is None:
+        if cleanup_attempt("poll", proc.poll) is None:
             if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                               capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+                def kill_tree():
+                    result = subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW,
+                    )
+                    result.check_returncode()
+                cleanup_attempt("taskkill", kill_tree)
             else:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait(timeout=10)
+                def kill_tree():
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                cleanup_attempt("killpg", kill_tree)
+            if cleanup_attempt("poll", proc.poll) is None:
+                cleanup_attempt("kill", proc.kill)
+            cleanup_attempt("wait", lambda: proc.wait(timeout=10))
+            if cleanup_attempt("poll", proc.poll) is None:
+                cleanup_attempt("kill retry", proc.kill)
+                cleanup_attempt("wait retry", lambda: proc.wait(timeout=1))
+        cleanup_attempt("reader join", lambda: reader.join(timeout=1))
+        # A surviving descendant may retain the pipe: never await EOF indefinitely.
+        drain_deadline = time.monotonic() + 1
+        while time.monotonic() < drain_deadline:
+            try:
+                raw_line = lines.get_nowait()
+            except queue.Empty:
+                break
+            if raw_line is None:
+                continue
+            try:
+                handle_line(raw_line)
+            except BaseException as exc:
+                cleanup_failure(exc, "处理末尾输出")
+                cleanup_attempt(
+                    "记录末尾输出",
+                    lambda: emitter.log("INFO", raw_line.rstrip(), stage=stage_id),
+                )
         raise
     finally:
-        reader.join(timeout=1)
+        cleanup_attempt("reader join", lambda: reader.join(timeout=1))
         if not reader.is_alive():
-            proc.stdout.close()
+            cleanup_attempt("stdout close", proc.stdout.close)

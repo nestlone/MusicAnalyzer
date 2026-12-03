@@ -105,13 +105,23 @@ def _template_chords(y, sr: int) -> list[dict]:
     return segments
 
 
-def _chordino(path: str) -> list[dict] | None:
+def _chordino(path: str, emitter=None) -> list[dict] | None:
     try:
         from chord_extractor.extractors import Chordino
-
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("chord_extractor", "chord_extractor.extractors") and emitter is not None:
+            emitter.exception(exc, "Chordino 依赖加载失败，回退模板和弦", stage=STAGE_ID, level="WARN")
+        return None
+    except Exception as exc:  # noqa: BLE001
+        if emitter is not None:
+            emitter.exception(exc, "Chordino 加载失败，回退模板和弦", stage=STAGE_ID, level="WARN")
+        return None
+    try:
         extractor = Chordino()
         raw = extractor.extract(str(path))
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        if emitter is not None:
+            emitter.exception(exc, "Chordino 运行失败，回退模板和弦", stage=STAGE_ID, level="WARN")
         return None
     items = [
         {"start": float(item.timestamp), "chord": item.chord}
@@ -148,7 +158,7 @@ def run(ctx: Context) -> dict:
     )
     emitter.stage(STAGE_ID, "running", 0.55, "识别和弦")
 
-    chords = _chordino(source)
+    chords = _chordino(source, emitter=emitter)
     method = "chordino"
     if not chords:
         chords = _template_chords(y, sr)

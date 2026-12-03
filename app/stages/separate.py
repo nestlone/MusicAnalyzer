@@ -7,10 +7,15 @@ import sys
 from pathlib import Path
 
 from .. import audio
+from ..model_runtime import CancelledError
 from .base import Context
 
 STAGE_ID = "separate"
 STEM_NAMES = ("vocals", "drums", "bass", "other", "piano", "guitar")
+
+
+class _MissingSeparatorDependency(RuntimeError):
+    """Expected optional separator dependency absence, not a model failure."""
 
 
 def _device(ctx: Context) -> str:
@@ -21,7 +26,12 @@ def _device(ctx: Context) -> str:
         import torch
 
         return "cuda" if torch.cuda.is_available() else "cpu"
-    except Exception:
+    except ModuleNotFoundError as exc:
+        if exc.name != "torch":
+            ctx.emitter.exception(exc, "设备探测失败，回退 CPU", stage=STAGE_ID, level="WARN")
+        return "cpu"
+    except Exception as exc:  # noqa: BLE001
+        ctx.emitter.exception(exc, "设备探测失败，回退 CPU", stage=STAGE_ID, level="WARN")
         return "cpu"
 
 
@@ -54,7 +64,7 @@ def _run_demucs(
     detail: str | None = None,
 ) -> dict[str, str]:
     if importlib.util.find_spec("demucs") is None:
-        raise RuntimeError("未安装 demucs，请执行: pip install demucs")
+        raise _MissingSeparatorDependency("未安装 demucs，请执行: pip install demucs")
     model = model or ctx.pipeline_cfg.get("demucs_model") or "htdemucs_ft"
     out = ctx.dir("separate") / out_subdir
     device = _device(ctx)
@@ -114,7 +124,11 @@ def _refine_stems(ctx: Context, mix: str, stems: dict[str, str]) -> tuple[dict[s
             if name in extra:
                 stems[name] = extra[name]
         return stems, True
+    except CancelledError:
+        raise
     except Exception as exc:  # noqa: BLE001
+        if not isinstance(exc, _MissingSeparatorDependency):
+            ctx.emitter.exception(exc, "追加钢琴/吉他分轨失败", stage=STAGE_ID, level="WARN")
         ctx.emitter.log("WARN", f"追加钢琴/吉他分轨失败: {exc}", stage=STAGE_ID)
         return stems, False
 
@@ -134,7 +148,7 @@ def _audio_separator_exe() -> str | None:
 def _run_roformer(ctx: Context, mix: str) -> dict[str, str]:
     exe = _audio_separator_exe()
     if not exe:
-        raise RuntimeError("未找到 audio-separator，请执行: pip install audio-separator")
+        raise _MissingSeparatorDependency("未找到 audio-separator，请执行: pip install audio-separator")
     model = ctx.pipeline_cfg.get(
         "roformer_model", "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
     )
@@ -190,7 +204,11 @@ def run(ctx: Context) -> dict:
                         if name != "vocals":
                             stems[name] = path
                     method = "roformer+demucs"
+            except CancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001
+                if not isinstance(exc, _MissingSeparatorDependency):
+                    emitter.exception(exc, "RoFormer 失败，回退到 Demucs", stage=STAGE_ID, level="WARN")
                 emitter.log(
                     "WARN",
                     f"RoFormer 失败（{exc}），回退到 Demucs",
@@ -213,8 +231,12 @@ def run(ctx: Context) -> dict:
         ctx.save_json(STAGE_ID, result)
         emitter.stage(STAGE_ID, "done", 1.0, f"{method}，{len(stems)} 轨")
         return result
+    except CancelledError:
+        raise
     except Exception as exc:  # noqa: BLE001
         if allow_fallback:
+            if not isinstance(exc, _MissingSeparatorDependency):
+                emitter.exception(exc, "分轨失败，回退原曲", stage=STAGE_ID, level="WARN")
             result = _no_separation(ctx, str(exc))
             ctx.save_json(STAGE_ID, result)
             return result

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from . import audio, ffmpeg_tools
 from .config import load_config, redacted_config
-from .events import Emitter
+from .events import Emitter, cleanup_logs, new_log_path, redact_text
 from .cache import cache_ok, file_digest, stage_signature
 from .stages import (asr, emotion, harmony, melody, prepare, rhythm, separate,
                      story, structure)
@@ -51,7 +51,21 @@ def run(args) -> int:
     workdir = audio.workdir_for(output_root, input_path)
     workdir.mkdir(parents=True, exist_ok=True)
     cancel_file = getattr(args, "cancel_file", None)
-    emitter = Emitter(workdir / "run.log", cancel_file=cancel_file)
+    secrets = tuple(cfg.get(section, {}).get("api_key", "") for section in ("soniox", "llm"))
+    log_path = new_log_path()
+    cleanup_errors = cleanup_logs(active_path=log_path)
+    emitter = Emitter(log_path, cancel_file=cancel_file, secrets=secrets)
+    for error in cleanup_errors:
+        emitter.log("WARN", f"旧诊断日志清理失败：{error}")
+    try:
+        return _run_pipeline(args, cfg, input_path, output_root, workdir, emitter, cancel_file, secrets,
+                             log_path)
+    except Exception as exc:
+        emitter.exception(exc, "分析流水线失败")
+        raise
+
+
+def _run_pipeline(args, cfg, input_path, output_root, workdir, emitter, cancel_file, secrets, log_path):
     ctx = Context(input_path=input_path, workdir=workdir, cfg=cfg, emitter=emitter,
                   input_sha256=file_digest(input_path), force=args.force,
                   cancel_file=Path(cancel_file) if cancel_file else None)
@@ -63,6 +77,7 @@ def run(args) -> int:
         input=str(input_path),
         workdir=str(workdir),
         output_root=str(output_root),
+        log_path=str(log_path),
     )
     emitter.log("INFO", f"输入: {input_path}")
     emitter.log("INFO", f"工作目录: {workdir}")
@@ -99,6 +114,10 @@ def run(args) -> int:
                 status = "failed"
                 result["error"] = "阶段返回了未知状态"
             result["status"] = status
+            if result.get("error"):
+                result["error"] = redact_text(str(result["error"]), secrets)[:800]
+                level = "INFO" if status == "cancelled" else ("WARN" if status == "partial" else "ERROR")
+                emitter.log(level, f"{label} {status}: {result['error']}", stage=stage_id)
             if status == "done":
                 result["_signature"] = signature
                 ctx.signatures[stage_id] = signature
@@ -110,26 +129,29 @@ def run(args) -> int:
                 cancelled = True
                 break
         except Exception as exc:  # noqa: BLE001
-            message = str(exc) or exc.__class__.__name__
+            message = redact_text(str(exc) or exc.__class__.__name__, secrets)[:800]
             is_cancelled = exc.__class__.__name__ == "CancelledError"
             status = "cancelled" if is_cancelled else "failed"
             emitter.stage(stage_id, status, detail=message)
-            emitter.log("ERROR", f"{label} 失败: {message}", stage=stage_id)
-            if stage_id == "prepare":
-                raise
-            if stage_id == "separate":
-                if ctx.pipeline_cfg.get("allow_no_separation"):
-                    result = _fallback_separate(ctx, message)
-                    ctx.data[stage_id] = result
-                    ctx.save_json(stage_id, result)
-                    emitter.stage(stage_id, "partial", detail=message)
-                    emitter.log("WARN", "分轨失败，后续使用原曲继续分析", stage=stage_id)
-                    continue
-                raise
-            ctx.data[stage_id] = {"status": status, "error": message}
+            emitter.log("INFO" if is_cancelled else "ERROR",
+                        f"{label} {'已取消' if is_cancelled else '失败'}: {message}", stage=stage_id)
             if is_cancelled:
+                ctx.data[stage_id] = {"status": status, "error": message}
                 cancelled = True
                 break
+            fatal = stage_id == "prepare" or (
+                stage_id == "separate" and not ctx.pipeline_cfg.get("allow_no_separation"))
+            if fatal:
+                raise
+            emitter.exception(exc, f"{label} 失败", stage=stage_id)
+            if stage_id == "separate":
+                result = _fallback_separate(ctx, message)
+                ctx.data[stage_id] = result
+                ctx.save_json(stage_id, result)
+                emitter.stage(stage_id, "partial", detail=message)
+                emitter.log("WARN", "分轨失败，后续使用原曲继续分析", stage=stage_id)
+                continue
+            ctx.data[stage_id] = {"status": status, "error": message}
 
     duration = (ctx.data.get("prepare") or {}).get("duration")
     statuses = [stage.get("status") for stage in ctx.data.values() if isinstance(stage, dict)]
@@ -160,6 +182,7 @@ def run(args) -> int:
     try:
         ResultIndex(output_root).upsert(result_path)
     except Exception as exc:
+        emitter.exception(exc, "结果摘要索引更新失败", level="WARN")
         emitter.log("WARN", f"结果已保存，但摘要索引更新失败：{exc}")
 
     summary = {
@@ -196,7 +219,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(
             json.dumps(
-                {"type": "error", "message": str(exc)},
+                {"type": "error",
+                 "message": f"{type(exc).__name__}: 分析中止，请查看日志获取详细信息"},
                 ensure_ascii=False,
             ),
             flush=True,

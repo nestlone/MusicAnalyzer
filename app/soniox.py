@@ -22,6 +22,8 @@ def _request(
     ctype: str = "application/json",
     retries: int = 6,
     timeout: int = 180,
+    emitter=None,
+    stage_id: str = "asr",
 ):
     body = data
     if data is not None and ctype == "application/json":
@@ -42,13 +44,25 @@ def _request(
                 return {}
             return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read()[:500].decode("utf-8", "replace")
+            raw_detail = exc.read()
+            full_detail = raw_detail.decode("utf-8", "replace")
+            detail = raw_detail[:500].decode("utf-8", "replace")
+            if emitter is not None:
+                emitter.exception(
+                    exc, f"Soniox HTTP {exc.code}，第 {attempt + 1} 次请求失败",
+                    stage=stage_id, level="WARN", detail=full_detail,
+                )
             last_error = RuntimeError(f"Soniox HTTP {exc.code}: {detail}")
             if exc.code == 429 or exc.code >= 500:
                 time.sleep(2 + attempt * 3)
                 continue
             raise last_error
         except Exception as exc:  # noqa: BLE001
+            if emitter is not None:
+                emitter.exception(
+                    exc, f"Soniox 第 {attempt + 1} 次请求失败",
+                    stage=stage_id, level="WARN",
+                )
             last_error = exc
             if attempt == retries - 1:
                 raise
@@ -56,7 +70,7 @@ def _request(
     raise last_error or RuntimeError("Soniox request failed")
 
 
-def upload(path: str | Path, key: str) -> dict:
+def upload(path: str | Path, key: str, emitter=None, stage_id: str = "asr") -> dict:
     path = Path(path)
     boundary = uuid.uuid4().hex
     content_type = {
@@ -80,6 +94,7 @@ def upload(path: str | Path, key: str) -> dict:
         b"".join(parts),
         method="POST",
         ctype=f"multipart/form-data; boundary={boundary}",
+        emitter=emitter, stage_id=stage_id,
     )
 
 
@@ -89,6 +104,8 @@ def create_transcription(
     model: str,
     language_hints: list[str] | None,
     translate_to: str | None,
+    emitter=None,
+    stage_id: str = "asr",
 ) -> dict:
     payload: dict = {"file_id": file_id, "model": model}
     if language_hints:
@@ -98,7 +115,9 @@ def create_transcription(
             "type": "one_way",
             "target_language": translate_to,
         }
-    return _request(key, "/v1/transcriptions", payload)
+    return _request(
+        key, "/v1/transcriptions", payload, emitter=emitter, stage_id=stage_id
+    )
 
 
 def wait_transcription(
@@ -111,7 +130,10 @@ def wait_transcription(
     started = time.time()
     polls = 0
     while True:
-        status = _request(key, f"/v1/transcriptions/{transcription_id}")
+        status = _request(
+            key, f"/v1/transcriptions/{transcription_id}",
+            emitter=emitter, stage_id=stage_id,
+        )
         state = status.get("status", "")
         if state == "completed":
             return status
@@ -132,17 +154,32 @@ def wait_transcription(
         time.sleep(4)
 
 
-def delete_remote(key: str, file_id: str | None, transcription_id: str | None) -> None:
+def delete_remote(
+    key: str, file_id: str | None, transcription_id: str | None,
+    emitter=None, stage_id: str = "asr",
+) -> None:
     if transcription_id:
         try:
-            _request(key, f"/v1/transcriptions/{transcription_id}", method="DELETE")
-        except Exception:
-            pass
+            _request(
+                key, f"/v1/transcriptions/{transcription_id}", method="DELETE",
+                emitter=emitter, stage_id=stage_id,
+            )
+        except Exception as exc:
+            if emitter is not None:
+                emitter.exception(
+                    exc, "Soniox 远端转写任务清理失败", stage=stage_id, level="WARN"
+                )
     if file_id:
         try:
-            _request(key, f"/v1/files/{file_id}", method="DELETE")
-        except Exception:
-            pass
+            _request(
+                key, f"/v1/files/{file_id}", method="DELETE",
+                emitter=emitter, stage_id=stage_id,
+            )
+        except Exception as exc:
+            if emitter is not None:
+                emitter.exception(
+                    exc, "Soniox 远端文件清理失败", stage=stage_id, level="WARN"
+                )
 
 
 LINE_MERGE_VERSION = 2
@@ -308,13 +345,14 @@ def process_audio(
     upload_path = audio.convert_flac(audio_path, workdir / "vocals_for_soniox.flac")
     emitter.stage(stage_id, "running", 0.15, "上传人声到 Soniox")
     emitter.log("INFO", f"上传人声: {upload_path.name}", stage=stage_id)
-    uploaded = upload(upload_path, key)
+    uploaded = upload(upload_path, key, emitter=emitter, stage_id=stage_id)
     file_id = uploaded["id"]
     transcription_id = None
     try:
         emitter.stage(stage_id, "running", 0.3, "创建转写任务")
         job = create_transcription(
-            file_id, key, model, language_hints, translate_to
+            file_id, key, model, language_hints, translate_to,
+            emitter=emitter, stage_id=stage_id,
         )
         transcription_id = job["id"]
         emitter.log("INFO", f"Soniox 任务已创建: {transcription_id}", stage=stage_id)
@@ -324,7 +362,8 @@ def process_audio(
         )
         emitter.stage(stage_id, "running", 0.85, "拉取转写结果")
         transcript = _request(
-            key, f"/v1/transcriptions/{transcription_id}/transcript"
+            key, f"/v1/transcriptions/{transcription_id}/transcript",
+            emitter=emitter, stage_id=stage_id,
         )
         tokens = transcript.get("tokens", [])
         original_tokens = [
@@ -364,7 +403,9 @@ def process_audio(
         )
         return result
     finally:
-        delete_remote(key, file_id, transcription_id)
+        delete_remote(
+            key, file_id, transcription_id, emitter=emitter, stage_id=stage_id
+        )
         try:
             upload_path.unlink(missing_ok=True)
         except OSError:

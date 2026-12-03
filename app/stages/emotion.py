@@ -130,12 +130,24 @@ def _audio_emotion(
     try:
         import torch
     except ModuleNotFoundError as exc:
+        if exc.name != "torch" and emitter is not None:
+            emitter.exception(exc, "Torch 依赖加载失败", stage=STAGE_ID, level="WARN")
         return {"enabled": False, "reason": f"缺少 torch：{exc.name or 'torch'}"}
+    except Exception as exc:  # noqa: BLE001
+        if emitter is not None:
+            emitter.exception(exc, "Torch 加载失败", stage=STAGE_ID, level="WARN")
+        return {"enabled": False, "reason": f"torch 不可用：{exc}"}
     try:
         if emitter is not None:
             _ensure_transformers(emitter, downloads or {})
         transformers = importlib.import_module("transformers")
+    except ModuleNotFoundError as exc:
+        if exc.name != "transformers" and emitter is not None:
+            emitter.exception(exc, "音频情感模型依赖加载失败", stage=STAGE_ID, level="WARN")
+        return {"enabled": False, "reason": f"transformers 不可用：{exc}"}
     except Exception as exc:  # noqa: BLE001
+        if emitter is not None:
+            emitter.exception(exc, "音频情感模型初始化失败", stage=STAGE_ID, level="WARN")
         return {"enabled": False, "reason": f"transformers 不可用：{exc}"}
 
     try:
@@ -185,6 +197,8 @@ def _audio_emotion(
             "note": "语音情感模型，唱腔属于域外数据，仅作参考",
         }
     except Exception as exc:  # noqa: BLE001
+        if emitter is not None:
+            emitter.exception(exc, "音频情感模型运行失败", stage=STAGE_ID, level="WARN")
         return {"enabled": False, "reason": str(exc)}
 
 
@@ -216,6 +230,7 @@ def _lyrics_emotion(ctx: Context, features: str, title: str, duration: float) ->
         parsed["enabled"] = True
         return parsed
     except Exception as exc:  # noqa: BLE001
+        ctx.emitter.exception(exc, "歌词情绪分析失败", stage=STAGE_ID, level="WARN")
         ctx.emitter.log("WARN", f"歌词情绪分析失败: {exc}", stage=STAGE_ID)
         return {"enabled": False, "reason": str(exc)}
 

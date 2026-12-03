@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .events import exception_details, redact_text
 from .model_versions import ALLIN1_SOURCE_REVISION
 from .model_runtime import CancelledError, check_cancelled
 from .stages.base import atomic_write_json
@@ -99,6 +100,15 @@ def structure(task):
         'source_revision_verified': False, 'model_revision_verified': False}}
 
 
+def report_exception(exc, message):
+    event = {'type': 'diagnostic', 'message': message,
+             'detail': redact_text(exception_details(exc))}
+    try:
+        print('MUSIC_ANALYZER_EVENT ' + json.dumps(event, ensure_ascii=True), flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def run(task):
     try:
         check_cancelled(task.get('cancel_file'))
@@ -106,17 +116,24 @@ def run(task):
             return structure(task)
         raise ValueError('unknown task kind')
     except Exception as exc:
-        return {'status': 'cancelled' if isinstance(exc, CancelledError) else 'blocked',
-                'error': error_text(exc)}
+        cancelled = isinstance(exc, CancelledError)
+        if not cancelled:
+            report_exception(exc, '模型工作进程分析失败')
+        return {'status': 'cancelled' if cancelled else 'blocked',
+                'error': '分析已取消' if cancelled else error_text(exc)}
 
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    task = json.loads(Path(args[0]).read_text(encoding='utf-8'))
-    result = run(task)
-    path = Path(task['result_path'])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(path, result)
+    try:
+        task = json.loads(Path(args[0]).read_text(encoding='utf-8'))
+        result = run(task)
+        path = Path(task['result_path'])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, result)
+    except Exception as exc:
+        report_exception(exc, '模型工作进程任务读取或结果发布失败')
+        return 1
     return 0
 
 

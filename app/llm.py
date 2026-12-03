@@ -84,7 +84,12 @@ def chat_with_metadata(
                 raise LLMError("LLM 返回空内容")
             return content, reasoning, choice.get("finish_reason")
         except urllib.error.HTTPError as exc:
-            detail = exc.read()[:800].decode("utf-8", "replace")
+            full_detail = exc.read().decode("utf-8", "replace")
+            if emitter is not None:
+                emitter.exception(
+                    exc, "LLM HTTP 请求失败", stage=stage, level="WARN", detail=full_detail
+                )
+            detail = full_detail[:800]
             last_error = LLMError(f"LLM HTTP {exc.code}: {detail}")
             if exc.code in (400, 422):
                 changed = False
@@ -123,6 +128,8 @@ def chat_with_metadata(
                 continue
             raise last_error
         except Exception as exc:  # noqa: BLE001
+            if emitter is not None:
+                emitter.exception(exc, "LLM 请求失败", stage=stage, level="WARN")
             last_error = exc
             if attempt == 3:
                 raise

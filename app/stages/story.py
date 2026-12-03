@@ -91,6 +91,7 @@ def _request_story_json(ctx: Context, llm_cfg: dict, user_prompt: str) -> tuple[
     try:
         return llm.extract_json(content), reasoning
     except ValueError as first_error:
+        emitter.exception(first_error, "故事分析 JSON 解析失败，尝试修复", stage=STAGE_ID, level="WARN")
         emitter.log("WARN", "故事分析 JSON 格式无效，尝试一次仅修复格式", stage=STAGE_ID)
         repair_prompt = (
             "请只修复下面内容的 JSON 语法，使其成为一个合法 JSON 对象。"

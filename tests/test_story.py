@@ -1,9 +1,77 @@
+import contextlib
+import io
 import json
+import tempfile
+import unittest
+import urllib.error
+
+from app import llm
+from app.events import Emitter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app.stages import story
+
+
+class LLMDiagnosticTests(unittest.TestCase):
+    def test_http_long_body_is_read_once_and_logged_without_gui_detail(self):
+        body = '错' * 1200 + 'HTTP_BODY_TAIL'
+        stream = Mock(wraps=io.BytesIO(body.encode('utf-8')))
+        error = urllib.error.HTTPError('https://example.invalid', 403, 'denied', {}, stream)
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()) as gui:
+            log_path = Path(root) / 'run.log'
+            emitter = Emitter(log_path)
+            with patch.object(llm, '_post', side_effect=error), self.assertRaises(llm.LLMError) as caught:
+                llm.chat_with_metadata({'api_key': 'offline'}, '', '', emitter, 'story')
+            saved = log_path.read_text(encoding='utf-8')
+        self.assertEqual(stream.read.call_count, 1)
+        self.assertIn(body, saved)
+        self.assertIn('Traceback', saved)
+        self.assertNotIn('HTTP_BODY_TAIL', str(caught.exception))
+        self.assertEqual(str(caught.exception), 'LLM HTTP 403: ' + body[:800])
+        self.assertNotIn('HTTP_BODY_TAIL', gui.getvalue())
+
+    def test_network_retry_success_retains_each_failure(self):
+        errors = [TimeoutError('first_timeout'), OSError('second_network_failure')]
+        response = {'choices': [{'message': {'content': '{"ok": true}'}, 'finish_reason': 'stop'}]}
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()) as gui:
+            log_path = Path(root) / 'run.log'
+            with patch.object(llm, '_post', side_effect=errors + [response]) as post, patch.object(llm.time, 'sleep') as sleep:
+                result = llm.chat_with_metadata({'api_key': 'offline'}, '', '', Emitter(log_path), 'story')
+            saved = log_path.read_text(encoding='utf-8')
+        self.assertEqual(result[0], '{"ok": true}')
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5])
+        self.assertIn('first_timeout', saved)
+        self.assertIn('second_network_failure', saved)
+        self.assertEqual(saved.count('Traceback'), 2)
+        self.assertEqual(gui.getvalue(), '')
+
+    def test_http_retry_success_keeps_full_body_and_existing_backoff(self):
+        body = 'x' * 2000 + 'RETRY_BODY_TAIL'
+        error = urllib.error.HTTPError('https://example.invalid', 503, 'busy', {}, io.BytesIO(body.encode()))
+        response = {'choices': [{'message': {'content': '{}'}}]}
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
+            log_path = Path(root) / 'run.log'
+            with patch.object(llm, '_post', side_effect=[error, response]), patch.object(llm.time, 'sleep') as sleep:
+                self.assertEqual(llm.chat_with_metadata({'api_key': 'offline'}, '', '', Emitter(log_path), 'story')[0], '{}')
+            self.assertIn(body, log_path.read_text(encoding='utf-8'))
+            sleep.assert_called_once_with(3)
+
+    def test_story_repair_success_keeps_original_parse_traceback(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()) as gui:
+            log_path = Path(root) / 'run.log'
+            ctx = SimpleNamespace(emitter=Emitter(log_path), dir=lambda name: Path(root))
+            with patch.object(story.llm, 'chat_with_metadata', side_effect=[('{invalid', '', 'stop'), ('{"ok": true}', '', 'stop')]):
+                result, _ = story._request_story_json(ctx, {}, 'offline')
+            saved = log_path.read_text(encoding='utf-8')
+        self.assertEqual(result, {'ok': True})
+        self.assertIn('JSONDecodeError', saved)
+        self.assertIn('Traceback', saved)
+        self.assertIn('WARN', gui.getvalue())
+        self.assertNotIn('Traceback', gui.getvalue())
+
 
 
 def test_story_prompt_and_report_omit_confidence_limitations_and_disclaimer():

@@ -331,6 +331,7 @@ class MainWindow(QMainWindow):
         self.result_path: Path | None = None
         self.report_path: Path | None = None
         self.workdir: Path | None = None
+        self.log_path: Path | None = None
         self.running = False
         self._hf_endpoint: str | None = None
         self.result_window = None
@@ -951,6 +952,7 @@ class MainWindow(QMainWindow):
         self.result_path = None
         self.report_path = None
         self.workdir = None
+        self.log_path = None
         self._update_log_path_button()
         self._clear_log_entries()
         self._log("INFO", "=" * 48)
@@ -993,6 +995,7 @@ class MainWindow(QMainWindow):
         self.result_path = None
         self.report_path = None
         self.workdir = None
+        self.log_path = None
         self._update_log_path_button()
         self._result_partial = False
         self._target_progress = {}
@@ -1203,6 +1206,7 @@ class MainWindow(QMainWindow):
             self._log(event.get("level", "INFO"), event.get("message", ""))
         elif kind == "start":
             self.workdir = Path(event.get("workdir", ""))
+            self.log_path = Path(event["log_path"]) if event.get("log_path") else None
             self.out_label.setText(f"输出：{self.workdir}")
             self.btn_open_out.setEnabled(True)
             self._update_log_path_button()
@@ -1306,11 +1310,11 @@ class MainWindow(QMainWindow):
         self.log_entries = []
 
     def _update_log_path_button(self) -> None:
-        path = self.workdir / "run.log" if self.workdir else None
+        path = self.log_path
         self.btn_copy_log.setEnabled(bool(path and path.is_file()))
 
     def copy_log_path(self) -> None:
-        path = self.workdir / "run.log" if self.workdir else None
+        path = self.log_path
         if path and path.is_file():
             QApplication.clipboard().setText(str(path))
 

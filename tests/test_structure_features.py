@@ -89,6 +89,46 @@ class StructureFeaturesTests(unittest.TestCase):
         self.assertIn("https://pypi.org/simple", args)
         self.assertEqual(install.call_args.kwargs["timeout"], 600)
 
+    def test_separator_and_chordino_failures_are_diagnosed(self):
+        from app.stages import separate, harmony
+        ctx = self.context()
+        ctx.pipeline_cfg = {"separator": "roformer"}
+        error = RuntimeError("model inference failed")
+        with patch.object(separate, "_run_roformer", side_effect=error), \
+             patch.object(separate, "_run_demucs", return_value={"vocals": "v.wav"}):
+            result = separate.run(ctx)
+        self.assertEqual(result["method"], "demucs_fallback")
+        self.assertIs(ctx.emitter.exception.call_args.args[0], error)
+        self.assertEqual(ctx.emitter.exception.call_args.kwargs["level"], "WARN")
+        extractor = types.ModuleType("chord_extractor.extractors")
+        extractor.Chordino = Mock(side_effect=error)
+        emitter = Mock()
+        with patch.dict(sys.modules, {"chord_extractor": types.ModuleType("chord_extractor"),
+                                      "chord_extractor.extractors": extractor}):
+            self.assertIsNone(harmony._chordino("offline.wav", emitter=emitter))
+        self.assertIs(emitter.exception.call_args.args[0], error)
+
+    def test_separator_original_mix_and_refinement_failures_are_diagnosed(self):
+        from app.stages import separate
+        ctx = self.context()
+        ctx.pipeline_cfg = {"allow_no_separation": True, "refine_stems": True}
+        error = RuntimeError("demucs failed")
+        with patch.object(separate, "_run_demucs", side_effect=error):
+            result = separate.run(ctx)
+            stems, refined = separate._refine_stems(ctx, "mix.wav", {"vocals": "v.wav"})
+        self.assertEqual(result["method"], "none")
+        self.assertFalse(refined)
+        self.assertEqual(stems, {"vocals": "v.wav"})
+        self.assertEqual(ctx.emitter.exception.call_count, 2)
+
+    def test_optional_separator_missing_dependency_is_not_diagnosed(self):
+        from app.stages import separate
+        ctx = self.context()
+        ctx.pipeline_cfg = {"allow_no_separation": True}
+        with patch.object(separate.importlib.util, "find_spec", return_value=None):
+            self.assertEqual(separate.run(ctx)["method"], "none")
+        ctx.emitter.exception.assert_not_called()
+
     def test_beatnet_failure_retains_librosa(self):
         ctx = self.context()
         with patch.object(rhythm, "_ensure_beatnet"), \
@@ -98,6 +138,8 @@ class StructureFeaturesTests(unittest.TestCase):
              patch.object(rhythm, "_analyze_stem", return_value={}):
             result = rhythm.run(ctx)
         self.assertEqual(result["global"]["source"], "librosa")
+        ctx.emitter.exception.assert_called_once()
+        self.assertEqual(ctx.emitter.exception.call_args.kwargs, {"stage": "rhythm", "level": "WARN"})
 
     def test_tempo_uses_supported_fallback_api(self):
         fallback = Mock(return_value=np.array([123.]))
@@ -107,9 +149,25 @@ class StructureFeaturesTests(unittest.TestCase):
                 tempo=fallback,
             )
         )
+        emitter = Mock()
         with patch.dict(sys.modules, {"librosa": librosa}):
-            self.assertEqual(rhythm._tempo(np.zeros(4), 22050), 123.)
+            self.assertEqual(rhythm._tempo(np.zeros(4), 22050, emitter=emitter), 123.)
         fallback.assert_called_once()
+        emitter.exception.assert_called_once()
+        self.assertEqual(emitter.exception.call_args.kwargs["level"], "WARN")
+
+    def test_chordino_missing_dependency_and_empty_results_are_not_diagnosed(self):
+        from app.stages import harmony
+        emitter = Mock()
+        with patch.dict(sys.modules, {"chord_extractor": None}):
+            self.assertIsNone(harmony._chordino("offline.wav", emitter=emitter))
+        extractor = types.ModuleType("chord_extractor.extractors")
+        extractor.Chordino = Mock()
+        extractor.Chordino.return_value.extract.return_value = []
+        with patch.dict(sys.modules, {"chord_extractor": types.ModuleType("chord_extractor"),
+                                      "chord_extractor.extractors": extractor}):
+            self.assertIsNone(harmony._chordino("offline.wav", emitter=emitter))
+        emitter.exception.assert_not_called()
 
     def test_empty_onsets_are_json_safe(self):
         librosa = types.SimpleNamespace(

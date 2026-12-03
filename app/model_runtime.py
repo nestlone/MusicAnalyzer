@@ -83,7 +83,13 @@ def run_worker(ctx, stage_id: str, task: dict, timeout: int = 86400) -> dict:
             event = json.loads(line.split(" ", 1)[1])
         except (ValueError, TypeError):
             return False
-        if event.get("type") == "stage":
+        if not isinstance(event, dict):
+            return True
+        if event.get("type") == "diagnostic":
+            ctx.emitter.diagnostic(str(event.get("detail") or ""),
+                                   message=str(event.get("message") or "模型工作进程异常"),
+                                   stage=stage_id)
+        elif event.get("type") == "stage":
             ctx.emitter.stage(stage_id, "running", event.get("progress"), event.get("detail", ""),
                               target_id=event.get("target_id"))
         return True

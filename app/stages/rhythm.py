@@ -18,12 +18,18 @@ STAGE_ID = "rhythm"
 ANALYSIS_SR = 22050
 
 
-def _tempo(onset_env, sr: int) -> float | None:
+def _tempo(onset_env, sr: int, emitter=None) -> float | None:
     import librosa
 
     try:
-        value = librosa.feature.rhythm.tempo(onset_envelope=onset_env, sr=sr)
-    except Exception:
+        tempo = librosa.feature.rhythm.tempo
+    except AttributeError:
+        tempo = librosa.feature.tempo
+    try:
+        value = tempo(onset_envelope=onset_env, sr=sr)
+    except Exception as exc:  # noqa: BLE001
+        if emitter is not None:
+            emitter.exception(exc, "节奏速度估计失败，回退兼容 API", stage=STAGE_ID, level="WARN")
         value = librosa.feature.tempo(onset_envelope=onset_env, sr=sr)
     arr = np.atleast_1d(value).astype(float)
     return float(arr[0]) if arr.size else None
@@ -97,7 +103,7 @@ def _band_onsets(y, sr: int, onsets: np.ndarray, hop: int = 512) -> dict:
     return counts
 
 
-def _analyze_stem(path: str, beats: np.ndarray) -> dict:
+def _analyze_stem(path: str, beats: np.ndarray, emitter=None) -> dict:
     import librosa
 
     y, sr = audio.load_mono(path, ANALYSIS_SR)
@@ -107,7 +113,7 @@ def _analyze_stem(path: str, beats: np.ndarray) -> dict:
         onset_envelope=onset_env, sr=sr, units="time", backtrack=True
     )
     onsets = np.asarray(onsets, dtype=float)
-    tempo = _tempo(onset_env, sr)
+    tempo = _tempo(onset_env, sr, emitter=emitter)
 
     if len(beats) > 1:
         distances = np.abs(onsets[:, None] - beats[None, :]).min(axis=1)
@@ -229,6 +235,7 @@ def run(ctx: Context) -> dict:
                 "INFO", f"BeatNet 输出 {len(beatnet_beats)} 个拍点", stage=STAGE_ID
             )
         except Exception as exc:  # noqa: BLE001
+            emitter.exception(exc, "BeatNet 检测失败，回退 librosa", stage=STAGE_ID, level="WARN")
             emitter.log("WARN", f"BeatNet 不可用（{exc}），回退 librosa", stage=STAGE_ID)
 
     analysis: dict[str, dict] = {}
@@ -237,7 +244,7 @@ def run(ctx: Context) -> dict:
         base = 0.15 + 0.7 * index / max(len(names), 1)
         emitter.stage(STAGE_ID, "running", base, f"分析 {name} 轨节奏")
         emitter.log("INFO", f"分析 {name} 轨节奏", stage=STAGE_ID)
-        analysis[name] = _analyze_stem(stems[name], global_beats)
+        analysis[name] = _analyze_stem(stems[name], global_beats, emitter=emitter)
 
     result = {
         "global": {

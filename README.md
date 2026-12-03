@@ -36,8 +36,8 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 ```bat
 build_launcher.bat
 git add <发布文件>
-git commit -m "Release v0.3.5"
-git tag v0.3.5
+git commit -m "Release v0.3.6"
+git tag v0.3.6
 git push origin main --tags
 ```
 
@@ -182,8 +182,9 @@ story.json
 story/report.md, story/story_reasoning.txt
 emotion.json
 result.json
-run.log
 ```
+
+详细运行日志和错误诊断统一保存在安装目录下的 `diagnostics/`，不占用歌曲结果目录；新日志超过 30 天或目录总量超过 200 MiB 时会在启动分析时自动清理。GUI 中“复制日志路径”可获取当前运行日志。升级不会删除旧结果目录中已有的 `run.log`。
 
 ## 下载源自动切换
 
@@ -227,5 +228,5 @@ GUI 运行时同样会自动选择 HuggingFace 源（Demucs 权重、可选情�
 - **找不到 ffmpeg**：安装 ffmpeg 并把 `bin` 加入 PATH。
 - **缺少 demucs**：`pip install demucs`；或在设置中勾选“分轨失败时使用原曲继续”。
 - **LLM 400/422 错误**：DeepSeek 官方接口的 `thinking` 必须是对象 `{"type":"enabled"}`，程序已按此发送；如果换用其他 OpenAI 兼容端点，可在设置里把“思考参数名”改为 `enable_thinking` 或 `reasoning_effort`。接口不接受 `response_format` 时程序会自动重试并改为从文本提取 JSON。
-- **故事分析只显示 error**：先看 `run.log` 里的 `LLM HTTP ...`；API Key、模型名、余额或接口参数问题都会记录在这里。
+- **故事分析只显示 error**：从 GUI 点击“复制日志路径”取得 `diagnostics/` 下的当前运行日志；完整异常堆栈和子进程输出保存在本地，界面及结果 JSON 仅显示简短错误摘要。
 - **歌词为空**：Soniox Key 未配置、音频无人声或纯器乐，都会导致空歌词；故事分析只会呈现现有歌词与音频特征支持的内容。
