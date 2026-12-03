@@ -696,6 +696,9 @@ namespace MusicAnalyzerLauncher
                 string target = Path.Combine(home, "MusicAnalyzer.exe");
                 if (!File.Exists(target))
                     return;
+                string icon = Path.Combine(home, "assets", "MusicAnalyzer.ico");
+                if (!File.Exists(icon))
+                    icon = target;
                 string desktop = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
                     "Music Analyzer.lnk");
@@ -703,8 +706,8 @@ namespace MusicAnalyzerLauncher
                     Environment.GetFolderPath(Environment.SpecialFolder.Programs),
                     "Music Analyzer.lnk");
                 string script = string.Format(
-                    "$w=New-Object -ComObject WScript.Shell; foreach($p in @('{0}','{1}')) {{ $s=$w.CreateShortcut($p); $s.TargetPath='{2}'; $s.WorkingDirectory='{3}'; $s.IconLocation='{2}'; $s.Save() }}",
-                    EscapePs(desktop), EscapePs(programs), EscapePs(target), EscapePs(home));
+                    "$w=New-Object -ComObject WScript.Shell; foreach($p in @('{0}','{1}')) {{ $s=$w.CreateShortcut($p); $s.TargetPath='{2}'; $s.WorkingDirectory='{3}'; $s.IconLocation='{4},0'; $s.Save() }}",
+                    EscapePs(desktop), EscapePs(programs), EscapePs(target), EscapePs(home), EscapePs(icon));
                 RunHidden("powershell.exe",
                     "-NoProfile -ExecutionPolicy Bypass -Command \"" + script + "\"",
                     home);

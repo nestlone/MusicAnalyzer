@@ -27,12 +27,32 @@ def configure_endpoint(task):
     os.environ['HF_ENDPOINT'] = endpoint
 
 
+def _natten_cuda_available(torch):
+    try:
+        from natten.functional import natten1dqkrpb
+
+        query = torch.zeros((1, 1, 3, 1), device='cuda')
+        bias = torch.zeros((1, 5), device='cuda')
+        natten1dqkrpb(query, query, bias, 3, 1)
+        return True
+    except Exception:
+        return False
+
+
 def device_for(torch, requested):
     if requested not in ('auto', 'cpu', 'cuda'):
         raise ValueError('device must be auto/cpu/cuda')
-    if requested == 'cuda' and not torch.cuda.is_available():
-        raise BlockedError('CUDA requested but unavailable')
-    return ('cuda' if torch.cuda.is_available() else 'cpu') if requested == 'auto' else requested
+    if requested == 'cpu':
+        return 'cpu'
+    if not torch.cuda.is_available():
+        if requested == 'cuda':
+            raise BlockedError('CUDA requested but unavailable')
+        return 'cpu'
+    if not _natten_cuda_available(torch):
+        if requested == 'cuda':
+            raise BlockedError('CUDA requested but NATTEN CUDA kernels are unavailable')
+        return 'cpu'
+    return 'cuda'
 
 
 def error_text(exc):

@@ -21,6 +21,17 @@ class ModelWorkerTests(unittest.TestCase):
         self.mix = self.root / 'mix.wav'
         self.mix.touch()
 
+    def test_auto_device_falls_back_when_natten_cuda_kernels_are_missing(self):
+        torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True))
+        with patch.object(worker, '_natten_cuda_available', return_value=False):
+            self.assertEqual(worker.device_for(torch, 'auto'), 'cpu')
+
+    def test_explicit_cuda_requires_natten_cuda_kernels(self):
+        torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True))
+        with patch.object(worker, '_natten_cuda_available', return_value=False):
+            with self.assertRaisesRegex(worker.BlockedError, 'NATTEN CUDA kernels'):
+                worker.device_for(torch, 'cuda')
+
     def test_structure_returns_serialized_allin1_result(self):
         @dataclasses.dataclass
         class Result:

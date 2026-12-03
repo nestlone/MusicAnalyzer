@@ -33,19 +33,21 @@ if errorlevel 1 (
   if not defined NOPAUSE pause
   exit /b 1
 )
-echo [0/6] Python:
+echo [0/7] Python:
 %PY% --version
 %PY% -c "import struct; print('  bits:', struct.calcsize('P')*8)"
 
 if exist ".venv\Scripts\python.exe" (
   ".venv\Scripts\python.exe" -c "import sys,struct; raise SystemExit(0 if (3,10)<=sys.version_info[:2]<=(3,14) and struct.calcsize('P')*8==64 else 1)" >nul 2>nul
   if errorlevel 1 (
-    echo   Existing .venv uses unsupported Python; recreating...
-    rmdir /s /q .venv
+    echo [ERROR] Existing .venv uses unsupported Python. It was preserved.
+    echo Install a supported 64-bit Python 3.10-3.14 and migrate the environment manually.
+    if not defined NOPAUSE pause
+    exit /b 1
   )
 )
 
-echo [0/6] Probing download mirrors...
+echo [0/7] Probing download mirrors...
 %PY% -m app.net_sources --mode auto --timeout 3 --write-env ".mirror_env.bat"
 if exist ".mirror_env.bat" call ".mirror_env.bat"
 if not defined PIP_INDEX_URL set "PIP_INDEX_URL=https://pypi.org/simple"
@@ -54,7 +56,7 @@ echo   pip  : %PIP_INDEX_URL%
 echo   torch: %TORCH_INDEX%
 
 if not exist ".venv\Scripts\python.exe" (
-  echo [1/6] Creating virtual environment...
+  echo [1/7] Creating virtual environment...
   %PY% -m venv .venv
   if errorlevel 1 (
     echo [ERROR] Failed to create venv.
@@ -62,12 +64,13 @@ if not exist ".venv\Scripts\python.exe" (
     exit /b 1
   )
 ) else (
-  echo [1/6] Reusing existing .venv
+  echo [1/7] Reusing existing .venv
 )
 
 set "VPY=.venv\Scripts\python.exe"
+set "PATH=%~dp0.venv\Scripts;%PATH%"
 
-echo [2/6] Upgrading pip...
+echo [2/7] Upgrading pip...
 "%VPY%" -m pip install --upgrade pip -i "%PIP_INDEX_URL%"
 if errorlevel 1 (
   echo   [WARN] pip mirror failed, retrying official...
@@ -75,7 +78,7 @@ if errorlevel 1 (
   if errorlevel 1 goto :fail
 )
 
-echo [3/6] Installing base dependencies...
+echo [3/7] Installing base dependencies...
 "%VPY%" -m pip install -r requirements.txt -i "%PIP_INDEX_URL%"
 if errorlevel 1 (
   echo   [WARN] pip mirror failed, retrying official...
@@ -83,32 +86,37 @@ if errorlevel 1 (
   if errorlevel 1 goto :fail
 )
 
-where nvidia-smi >nul 2>nul
-if %errorlevel%==0 (
-  echo [4/6] NVIDIA GPU detected. Installing PyTorch CUDA 12.8 build...
-  set "TORCH_OK="
-  call :try_torch "%TORCH_INDEX%"
-  if not defined TORCH_OK call :try_torch "https://mirrors.nju.edu.cn/pytorch/whl/cu128"
-  if not defined TORCH_OK call :try_torch "https://mirror.sjtu.edu.cn/pytorch-wheels/cu128"
-  if not defined TORCH_OK call :try_torch "https://download.pytorch.org/whl/cu128"
-  if not defined TORCH_OK (
-    echo [ERROR] PyTorch CUDA wheel is unavailable for this Python.
-    "%VPY%" --version
-    "%VPY%" -c "import struct; print('bits:', struct.calcsize('P')*8)"
-    echo Install 64-bit Python 3.13 and rerun setup.bat.
-    goto :fail
-  )
+"%VPY%" -c "import torch" >nul 2>nul
+if not errorlevel 1 (
+  echo [4/7] Keeping existing PyTorch installation.
 ) else (
-  echo [4/6] No NVIDIA GPU detected. Installing CPU PyTorch...
-  "%VPY%" -m pip install torch torchaudio -i "%PIP_INDEX_URL%"
-  if errorlevel 1 (
-    echo   [WARN] pip mirror failed, retrying official...
-    "%VPY%" -m pip install torch torchaudio -i https://pypi.org/simple
-    if errorlevel 1 goto :fail
+  where nvidia-smi >nul 2>nul
+  if not errorlevel 1 (
+    echo [4/7] NVIDIA GPU detected. Installing PyTorch CUDA 12.8 build...
+    set "TORCH_OK="
+    call :try_torch "%TORCH_INDEX%"
+    if not defined TORCH_OK call :try_torch "https://mirrors.nju.edu.cn/pytorch/whl/cu128"
+    if not defined TORCH_OK call :try_torch "https://mirror.sjtu.edu.cn/pytorch-wheels/cu128"
+    if not defined TORCH_OK call :try_torch "https://download.pytorch.org/whl/cu128"
+    if not defined TORCH_OK (
+      echo [ERROR] PyTorch CUDA wheel is unavailable for this Python.
+      "%VPY%" --version
+      "%VPY%" -c "import struct; print('bits:', struct.calcsize('P')*8)"
+      echo Install 64-bit Python 3.13 and rerun setup.bat.
+      goto :fail
+    )
+  ) else (
+    echo [4/7] No NVIDIA GPU detected. Installing CPU PyTorch...
+    "%VPY%" -m pip install torch torchaudio -i "%PIP_INDEX_URL%"
+    if errorlevel 1 (
+      echo   [WARN] pip mirror failed, retrying official...
+      "%VPY%" -m pip install torch torchaudio -i https://pypi.org/simple
+      if errorlevel 1 goto :fail
+    )
   )
 )
 
-echo [5/6] Installing Demucs...
+echo [5/7] Installing Demucs...
 "%VPY%" -m pip install -r requirements-demucs.txt -i "%PIP_INDEX_URL%"
 if errorlevel 1 (
   echo   [WARN] pip mirror failed, retrying official...
@@ -116,7 +124,11 @@ if errorlevel 1 (
   if errorlevel 1 goto :fail
 )
 
-echo [6/6] Checking ffmpeg...
+echo [6/7] Ensuring allin1 structure-analysis dependencies...
+"%VPY%" -m app.structure_dependencies --ensure
+if errorlevel 1 goto :fail
+
+echo [7/7] Checking ffmpeg...
 if exist "%~dp0tools\ffmpeg\bin\ffmpeg.exe" set "PATH=%~dp0tools\ffmpeg\bin;%PATH%"
 where ffmpeg >nul 2>nul
 if errorlevel 1 (

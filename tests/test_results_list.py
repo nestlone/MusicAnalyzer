@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from pathlib import Path
 from threading import Event
 
 from types import SimpleNamespace
@@ -407,7 +408,7 @@ def test_help_menu_version_and_contact_dialogs(tmp_path, app, monkeypatch):
         assert [action.text() for action in help_menu.actions()] == ["关于", "版本信息…", "联系我们…"]
         window.show_version_info()
         version = window.version_dialog
-        assert version.current_label.text() == "当前版本：0.3.2"
+        assert version.current_label.text() == f"当前版本：{(Path(__file__).resolve().parents[1] / 'VERSION').read_text(encoding='utf-8-sig').strip()}"
         assert version._reply is None
         window.show_version_info()
         assert window.version_dialog is version

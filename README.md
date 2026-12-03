@@ -27,7 +27,7 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 - 启动 GUI
 - 以后每次启动自动检查 GitHub Release 更新；有新版本时下载并校验 SHA-256，保留 `.venv`、`config.json` 和 `outputs`
 
-前置条件：Python 3.10+。ffmpeg/ffprobe 缺失时会自动下载到安装目录的 `toolsfmpegin`（约 120MB）。
+前置条件：64 位 Python 3.10+、Git for Windows 和可用于 Python 扩展的 Microsoft C++ Build Tools。ffmpeg/ffprobe 缺失时会自动下载到安装目录的 `tools/ffmpeg/bin`（约 120MB）。allin1/NATTEN 首次安装需要联网编译；首次曲式分析时再下载模型权重。
 
 便携模式：把启动器放在一个目录，并在旁边创建空文件 `portable.flag`，安装目录就变成启动器所在目录。
 
@@ -36,8 +36,8 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 ```bat
 build_launcher.bat
 git add <发布文件>
-git commit -m "Release v0.3.3"
-git tag v0.3.3
+git commit -m "Release v0.3.4"
+git tag v0.3.4
 git push origin main --tags
 ```
 
@@ -57,13 +57,15 @@ setup.bat
 ```
 
 `setup.bat` 会：
-- 创建 `.venv` 虚拟环境
+- 创建 `.venv` 虚拟环境，或复用已有环境；不兼容的旧环境会保留并提示，不会删除
 - 安装界面与分析依赖
-- 检测 NVIDIA 驱动；有 GPU 时安装 **PyTorch CUDA 12.8**（RTX 50 系列需要）
-- 无 GPU 时安装 CPU 版 PyTorch
+- 新环境检测 NVIDIA 驱动并安装对应 PyTorch；已有可导入的 Torch 会保留，不会因升级重装
 - 安装 Demucs
+- 自动检查并补齐固定版本的 allin1、madmom、NATTEN 曲式分析依赖
 - 打印 Python 版本、`torch` 版本、CUDA 是否可用、GPU 名称和显存
 - torch 安装失败时会依次尝试官方、南大、交大镜像；仍失败会提示安装 64 位 Python 3.13
+
+已有版本用户通过启动器升级时，会检测到安装清单变化并自动运行新的补装流程；补装失败不会记录依赖指纹，下次启动可重试。自定义“已有模型 Python”仍由用户管理，安装器不会修改该外部环境。
 
 **手动安装：**
 
@@ -73,6 +75,7 @@ python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 .venv\Scripts\pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
 .venv\Scripts\pip install -r requirements-demucs.txt
+.venv\Scripts\python -m app.structure_dependencies --ensure
 ```
 
 > RTX 50 系列（Blackwell，含 5070）必须使用 CUDA 12.8 及以上的 PyTorch（2.7+）。
@@ -93,8 +96,8 @@ pip install -r requirements-optional.txt
 ## v0.3.0 新模型阶段与验证范围
 
 - **曲式结构**：使用官方 allin1 `harmonix-all` 与其自有 `htdemucs` 预处理，输出 BPM、节拍、强拍、小节内拍号和原始段落标签；节奏阶段优先采用可用的 allin1 拍点。结果页提供段落时间条、表格及原曲定位播放。
-- **设备**：产品目标是 CPU 与 CUDA 均可使用，GPU 不是必需条件。目前已实测 CPU；本版本尚未完成 GPU 验收，不能据此保证特定 GPU 的兼容性或性能。
-- **安装边界**：现有 `setup.bat` 只安装基础依赖和 Demucs，allin1 结构分析依赖需在项目 `.venv` 或指定的已有模型 Python 中预先准备；缺少依赖时会显示安全诊断，整首显示“部分完成”，不会冒充分析成功。
+- **设备**：产品目标是 CPU 与 CUDA 均可使用，GPU 不是必需条件。目前已实测 CPU；GPU 上会先探测 NATTEN CUDA 算子，自动模式在算子不可用时将曲式阶段回退到 CPU；CUDA 构建与推理仍未完成 GPU 验收。
+- **安装边界**：`setup.bat` 会在项目 `.venv` 自动补齐 allin1 结构依赖；外部“已有模型 Python”不由安装器修改。安装依赖不下载曲式模型权重，首次分析时才下载；缺少构建工具或编译失败会明确报错，整首显示“部分完成”，不会冒充分析成功。
 - **allin1 依赖**：已验证 `allin1==1.1.0`、madmom 官方源码 `27f032e8947204902c675e5e341a3faf5dc86dae`（包含其固定模型子模块）与 NATTEN `0.14.6` 的 Windows CPU 构建。madmom 需 Cython 3；NATTEN 需应用 `model_compat/natten-0.14.6-msvc.patch`，通过 Ninja 强制重编译，并保证当前 Torch 要求的 C++ 标准。不能用最新版 NATTEN 直接替代 allin1 所需的旧接口；补丁的 GPU 构建未验收。
 
 已验证环境为 Windows 11、项目已有 Python 3.13.2、Torch 2.15.0 CPU、NumPy 2.5.5，未为验证新建环境或降级 Torch/NumPy：
