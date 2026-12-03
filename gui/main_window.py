@@ -58,7 +58,9 @@ SUPPORTED = {
 STAGES = [
     ("prepare", "预处理"),
     ("separate", "分轨"),
+    ("instruments", "乐器参考轨"),
     ("asr", "歌词转写"),
+    ("structure", "曲式结构"),
     ("rhythm", "节奏/节拍"),
     ("harmony", "调式/和弦"),
     ("melody", "旋律"),
@@ -67,6 +69,9 @@ STAGES = [
 ]
 
 STATUS_STYLE = {
+    "partial": ("部分完成", "#b26a00"),
+    "blocked": ("受阻", "#b26a00"),
+    "failed": ("失败", "#b00020"),
     "pending": ("等待中", "#8a91a3"),
     "running": ("运行中", "#2f5fd0"),
     "done": ("完成", "#1f8a4c"),
@@ -667,6 +672,9 @@ class MainWindow(QMainWindow):
 
     def _refresh_batch_table(self) -> None:
         status_labels = {
+            "partial": ("部分完成", "#b26a00"),
+            "blocked": ("受阻", "#b26a00"),
+            "failed": ("失败", "#b00020"),
             "pending": ("等待中", "#8a91a3"),
             "running": ("分析中", "#2f5fd0"),
             "done": ("完成", "#1f8a4c"),
@@ -815,6 +823,8 @@ class MainWindow(QMainWindow):
         self.result_path = None
         self.report_path = None
         self.workdir = None
+        self._result_partial = False
+        self._target_progress = {}
         self._reset_stages()
         prefix = (
             f"[{self.batch_index + 1}/{len(self.batch_files)}] "
@@ -883,12 +893,16 @@ class MainWindow(QMainWindow):
         else:
             done = sum(1 for entry in self.batch_queue if entry.get("status") == "done")
             failed = sum(1 for entry in self.batch_queue if entry.get("status") == "error")
+            partial_count = sum(1 for entry in self.batch_queue if entry.get("status") == "partial")
             if total > 1:
-                self.status_label.setText(f"批量完成：{done}/{total}")
+                self.status_label.setText(f"批量结束：成功 {done}/{total}，部分完成 {partial_count}，失败 {failed}")
                 self._log(
                     "INFO",
-                    f"批量分析结束：完成 {done}，失败 {failed}，共 {total}",
+                    f"批量分析结束：完成 {done}，部分完成 {partial_count}，失败 {failed}，共 {total}",
                 )
+            elif success and getattr(self, "_result_partial", False):
+                self.status_label.setText("部分完成（存在失败或受阻阶段）")
+                self._log("WARN", "分析部分完成，可查看已有结果")
             elif success:
                 self.status_label.setText("完成")
                 self._log("INFO", "分析完成")
@@ -956,13 +970,13 @@ class MainWindow(QMainWindow):
         if bar:
             if status == "running":
                 bar.setValue(int(max(0.0, min(1.0, progress)) * 100))
-            elif status in ("done", "skipped", "error", "warning"):
+            elif status in ("done", "skipped", "error", "warning", "partial", "blocked", "failed"):
                 bar.setValue(100 if status in ("done", "warning") else bar.value())
         detail_item = self.table.item(row, 3)
         if detail_item:
             detail_item.setText(detail or "")
             detail_item.setToolTip(detail or "")
-        weight = 1.0 if status in ("done", "skipped", "error", "warning", "cancel") else progress
+        weight = 1.0 if status in ("done", "skipped", "error", "warning", "cancel", "partial", "blocked", "failed") else progress
         self.stage_progress[stage_id] = max(0.0, min(1.0, weight))
         total = sum(self.stage_progress.values()) / len(self.stage_progress)
         self.overall.setValue(int(total * 100))
@@ -998,7 +1012,16 @@ class MainWindow(QMainWindow):
             progress = event.get("progress")
             if progress is None:
                 progress = self.stage_progress.get(stage_id, 0.0)
-            self._set_stage_row(stage_id, status, float(progress), event.get("detail", ""))
+            if status in ("partial", "blocked", "failed", "error"):
+                self._result_partial = True
+            detail = event.get("detail", "")
+            target = event.get("target_id") or event.get("target")
+            if target:
+                targets = getattr(self, "_target_progress", {})
+                targets[str(target)] = f"{status} {float(progress):.0%}"
+                self._target_progress = targets
+                detail = " | ".join(f"{key}: {value}" for key, value in targets.items()) + (f" · {detail}" if detail else "")
+            self._set_stage_row(stage_id, status, float(progress), detail)
             if status == "running" and event.get("detail"):
                 self.status_label.setText(event["detail"])
         elif kind == "log":
@@ -1010,6 +1033,8 @@ class MainWindow(QMainWindow):
         elif kind == "result":
             self.result_path = Path(event.get("path", ""))
             summary = event.get("summary") or {}
+            if event.get("status") in ("partial", "blocked", "failed") or summary.get("status") in ("partial", "blocked", "failed"):
+                self._result_partial = True
             report = summary.get("report")
             self.report_path = Path(report) if report else None
             self.btn_open_out.setEnabled(True)
@@ -1040,12 +1065,24 @@ class MainWindow(QMainWindow):
             and self.result_path is not None
             and self.result_path.exists()
         )
+        partial = getattr(self, "_result_partial", False)
+        if self.result_path and self.result_path.is_file():
+            try:
+                result = json.loads(self.result_path.read_text(encoding="utf-8"))
+                payloads = list((result.get("stages") or {}).values()) + [result.get(key) for key, _ in STAGES]
+                partial = partial or result.get("status") in ("partial", "blocked", "failed", "error") or any(
+                    isinstance(payload, dict) and (payload.get("error") or payload.get("status") in ("partial", "blocked", "failed", "error"))
+                    for payload in payloads
+                )
+            except (OSError, ValueError):
+                success = False
+        self._result_partial = bool(partial)
         entry = self._entry_for(self._current_file)
         if entry:
             if self.batch_cancelled:
                 entry["status"] = "cancel"
             else:
-                entry["status"] = "done" if success else "error"
+                entry["status"] = ("partial" if partial else "done") if success else "error"
             entry["result"] = str(self.result_path) if success else ""
         self._refresh_batch_table()
         if self.results_window is not None and self.results_window.isVisible():

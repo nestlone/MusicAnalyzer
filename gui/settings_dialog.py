@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QTabWidget,
@@ -180,6 +181,20 @@ class SettingsDialog(QDialog):
         self.hf_endpoint = QLineEdit(downloads.get("hf_endpoint", ""))
         self.hf_endpoint.setPlaceholderText("留空自动选择，例如 https://hf-mirror.com")
 
+        self.enable_instruments = QCheckBox("启用乐器参考轨（整阶段）")
+        self.enable_instruments.setChecked(bool(pipeline.get("enable_instruments", True)))
+        self.enable_structure = QCheckBox("启用曲式结构分析（整阶段）")
+        self.enable_structure.setChecked(bool(pipeline.get("enable_structure", True)))
+        self.model_python = QLineEdit(str(pipeline.get("model_python") or ""))
+        self.model_python.setPlaceholderText("可选：已有模型环境的 python.exe，不创建环境")
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model_python)
+        model_browse = QPushButton("选择已有 Python")
+        model_browse.clicked.connect(self._browse_model_python)
+        model_row.addWidget(model_browse)
+        form.addRow("", self.enable_instruments)
+        form.addRow("", self.enable_structure)
+        form.addRow("模型 Python", model_row)
         form.addRow("分轨方式", self.separator)
         form.addRow("Demucs 模型", self.demucs_model)
         form.addRow("推理设备", self.device)
@@ -204,7 +219,19 @@ class SettingsDialog(QDialog):
         if path:
             self.output_dir.setText(path)
 
+    def _browse_model_python(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "选择已有模型 Python", self.model_python.text(), "Python (python.exe python python3);;所有文件 (*)")
+        if path:
+            self.model_python.setText(path)
+
     def _save(self) -> None:
+        model_python = self.model_python.text().strip()
+        if model_python and not Path(model_python).expanduser().is_file():
+            QMessageBox.warning(self, "模型 Python 不可用", "请选择已经存在的 Python 可执行文件，或留空。")
+            return
+        self.cfg["pipeline"]["enable_instruments"] = self.enable_instruments.isChecked()
+        self.cfg["pipeline"]["enable_structure"] = self.enable_structure.isChecked()
+        self.cfg["pipeline"]["model_python"] = str(Path(model_python).expanduser()) if model_python else ""
         soniox = self.cfg["soniox"]
         soniox["api_key"] = self.soniox_key.text().strip()
         soniox["model"] = self.soniox_model.text().strip() or "stt-async-v6"

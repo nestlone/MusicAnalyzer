@@ -1,4 +1,5 @@
 .venv/
+.venv-models/
 .mirror_env.bat
 __pycache__/
 *.pyc

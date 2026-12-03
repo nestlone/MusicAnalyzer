@@ -59,7 +59,9 @@ STEM_ORDER = ["vocals", "drums", "bass", "other", "piano", "guitar", "instrument
 STAGE_LABELS = {
     "prepare": "预处理",
     "separate": "分轨",
+    "instruments": "乐器参考轨",
     "asr": "歌词转写",
+    "structure": "曲式结构",
     "rhythm": "节奏/节拍",
     "harmony": "调式/和弦",
     "melody": "旋律",
@@ -102,21 +104,19 @@ class WaveformWidget(QWidget):
         try:
             import soundfile as sf
 
-            data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-            y = data.mean(axis=1)
-            self.duration = len(y) / sr if sr else 0.0
-            buckets = 3000
-            if len(y) == 0:
-                self.message = "音频为空"
-            elif len(y) < buckets:
-                self.peaks = np.stack([y, y], axis=1)
-            else:
-                chunk = len(y) // buckets
-                trimmed = y[: chunk * buckets].reshape(buckets, chunk)
-                self.peaks = np.stack(
-                    [trimmed.min(axis=1), trimmed.max(axis=1)], axis=1
-                )
-            self.message = ""
+            # Bounded preview: at most 128 * 512 frames, regardless of file size.
+            # Sparse samples are a preview, not a full-file amplitude envelope.
+            with sf.SoundFile(str(path)) as audio:
+                self.duration = len(audio) / audio.samplerate if audio.samplerate else 0.0
+                peaks = []
+                for offset in np.linspace(0, max(0, len(audio) - 512), min(128, len(audio)), dtype=int):
+                    audio.seek(int(offset))
+                    y = audio.read(512, dtype="float32", always_2d=True).mean(axis=1)
+                    if len(y):
+                        peaks.append((y.min(), y.max()))
+                self.peaks = np.asarray(peaks) if peaks else None
+            self.message = "" if peaks else "音频为空"
+            self.setToolTip("有界采样波形预览（非全文件峰值）")
         except Exception as exc:  # noqa: BLE001
             self.message = f"无法读取波形：{exc}"
         self.update()
@@ -167,6 +167,30 @@ class WaveformWidget(QWidget):
         self.seekRequested.emit(max(0.0, min(1.0, ratio)))
 
 
+class StructureTimeline(QWidget):
+    seekRequested = Signal(float)
+
+    def __init__(self, segments, duration):
+        super().__init__()
+        self.segments = segments
+        self.duration = max(float(duration or 0), max((float(s.get("end", 0)) for s in segments), default=0))
+        self.setMinimumHeight(72)
+        self.setToolTip("点击时间条，从原曲对应秒数播放")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        for i, segment in enumerate(self.segments):
+            start = float(segment.get("start", 0)) / (self.duration or 1)
+            end = float(segment.get("end", 0)) / (self.duration or 1)
+            x, width = int(start * self.width()), max(1, int((end - start) * self.width()))
+            painter.fillRect(x, 8, width, 45, QColor.fromHsv((i * 53) % 360, 80, 235))
+            painter.drawText(x + 3, 34, str(segment.get("label", "")))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.duration:
+            self.seekRequested.emit(max(0., min(1., event.position().x() / max(1, self.width()))) * self.duration)
+
+
 class StemRow(QFrame):
     playRequested = Signal(str)
     seekRequested = Signal(str, float)
@@ -190,7 +214,8 @@ class StemRow(QFrame):
         layout.setSpacing(8)
 
         name_label = QLabel(label)
-        name_label.setFixedWidth(86)
+        name_label.setFixedWidth(180)
+        name_label.setWordWrap(True)
         name_label.setStyleSheet("font-weight: 600;")
         self.btn_play = QPushButton("播放")
         self.btn_play.setFixedWidth(70)
@@ -252,7 +277,7 @@ class ResultWindow(QMainWindow):
         self.lyric_lines: list[dict] = []
         self.stem_rows: dict[str, StemRow] = {}
         self.active_stem: str | None = None
-        self._pending_seek: float | None = None
+        self._pending_seek: tuple[str, float] | None = None
         self._pending_waveforms: list[str] = []
         self.player = None
         self.audio_output = None
@@ -300,6 +325,8 @@ class ResultWindow(QMainWindow):
         self.tabs.addTab(self.overview_tab, "概览")
         self.tabs.addTab(self.player_tab, "分轨与播放")
         self.tabs.addTab(self.lyrics_tab, "歌词")
+        self.structure_tab = QWidget()
+        self.tabs.addTab(self.structure_tab, "曲式结构")
         self.tabs.addTab(self.rhythm_tab, "节奏/节拍")
         self.tabs.addTab(self.harmony_tab, "调式/和弦")
         self.tabs.addTab(self.melody_tab, "旋律")
@@ -401,6 +428,7 @@ class ResultWindow(QMainWindow):
             self.audio_output.setVolume(0.8)
             self.player.positionChanged.connect(self._on_position)
             self.player.durationChanged.connect(self._on_duration)
+            self.player.mediaStatusChanged.connect(lambda _: self._apply_pending_seek())
             self.player.playbackStateChanged.connect(self._on_state)
             self.player.errorOccurred.connect(self._on_player_error)
         except Exception as exc:  # noqa: BLE001
@@ -412,6 +440,9 @@ class ResultWindow(QMainWindow):
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or "filename" not in data and "stages" not in data:
             raise ValueError("不是 MusicAnalyzer 的 result.json")
+        self.stop_playback()
+        if self.player is not None:
+            self.player.setSource(QUrl())
         self.result = data
         self.result_path = path
         self.workdir = Path(data.get("workdir") or path.parent)
@@ -421,6 +452,7 @@ class ResultWindow(QMainWindow):
         self._populate_overview()
         self._populate_player()
         self._populate_lyrics()
+        self._populate_structure()
         self._populate_rhythm()
         self._populate_harmony()
         self._populate_melody()
@@ -449,6 +481,7 @@ class ResultWindow(QMainWindow):
 
         grid = QGridLayout()
         rows = [
+            ("结果状态", str(self.result.get("status") or "—")),
             ("文件", str(self.result.get("filename", "—"))),
             ("时长", _fmt_time(self.result.get("duration"))),
             ("分轨方式", str((self._separate() or {}).get("method", "—"))),
@@ -480,9 +513,12 @@ class ResultWindow(QMainWindow):
         table.setColumnWidth(0, 140)
         table.setColumnWidth(1, 100)
         for row, (stage_id, label) in enumerate(STAGE_LABELS.items()):
-            payload = stages.get(stage_id)
+            payload = stages.get(stage_id, self.result.get(stage_id))
             if payload is None:
                 status, detail = "未运行", ""
+            elif isinstance(payload, dict) and payload.get("status") in ("partial", "blocked", "failed", "error"):
+                status = {"partial": "部分完成", "blocked": "受阻", "failed": "失败", "error": "失败"}[payload["status"]]
+                detail = str(payload.get("reason") or payload.get("error") or "")
             elif isinstance(payload, dict) and payload.get("error"):
                 status, detail = "失败", str(payload.get("error"))
             elif isinstance(payload, dict) and payload.get("skipped"):
@@ -514,18 +550,31 @@ class ResultWindow(QMainWindow):
         for name, path in (separate.get("stems") or {}).items():
             if path and Path(path).exists():
                 self.stems[name] = str(path)
+        self.stem_labels = {name: STEM_LABELS.get(name, name) for name in self.stems}
+        self._mix_id = "mix" if "mix" in self.stems else None
         if prepare_mix and Path(prepare_mix).exists():
-            self.stems.setdefault("mix", prepare_mix)
+            self._mix_id = "original:mix"
+            self.stems[self._mix_id] = str(prepare_mix)
+            self.stem_labels[self._mix_id] = "原曲"
+        instruments = self.result.get("instruments") or (self.result.get("stages") or {}).get("instruments") or {}
+        for index, target in enumerate(instruments.get("targets") or []):
+            path = target.get("path")
+            if target.get("status") != "done" or not path or not Path(path).exists():
+                continue
+            # Namespace + occurrence prevent canonical/reference or duplicate label collisions.
+            name = f"instruments:{index}:{target.get('id', index)}"
+            self.stems[name] = str(path)
+            role = "参考，可与其他轨重叠" if target.get("role") == "reference" else "乐器目标"
+            self.stem_labels[name] = f"{target.get('label') or target.get('id', index)}（{role}）"
 
         if not self.stems:
             self.now_label.setText("没有可用分轨")
             self.player_hint.setText("没有找到可播放的分轨文件。")
             return
 
-        for name in STEM_ORDER:
-            if name not in self.stems:
-                continue
-            row = StemRow(name, STEM_LABELS.get(name, name), self.stems[name])
+        for name in sorted(self.stems, key=lambda key: (STEM_ORDER.index(key) if key in STEM_ORDER else len(STEM_ORDER))):
+            row = StemRow(name, self.stem_labels[name], self.stems[name])
+            row.setToolTip(f"ID: {name}\n{self.stem_labels[name]}\n{self.stems[name]}")
             row.playRequested.connect(self.play_stem)
             row.seekRequested.connect(self.seek_stem)
             row.openRequested.connect(self.open_stem_external)
@@ -558,35 +607,53 @@ class ResultWindow(QMainWindow):
         self.active_stem = name
         for key, row in self.stem_rows.items():
             row.set_active(key == name)
-        self.now_label.setText(STEM_LABELS.get(name, name))
+        self.now_label.setText(self.stem_labels.get(name, name))
 
     def _active_row(self) -> StemRow | None:
         return self.stem_rows.get(self.active_stem) if self.active_stem else None
 
-    def play_stem(self, name: str, seek_ratio: float | None = None) -> None:
+    def play_stem(self, name: str, seek_ratio: float | None = None, *, seconds: float | None = None) -> None:
         row = self.stem_rows.get(name)
         if row is None:
             return
         if self.player is None:
             _open_path(row.path)
             return
-        if self.active_stem == name:
-            if seek_ratio is not None:
-                self._seek_row(row, seek_ratio)
-                self.player.play()
-            elif self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                self.player.pause()
-            else:
-                if self.player.source().isEmpty():
-                    self.player.setSource(QUrl.fromLocalFile(row.path))
-                self.player.play()
-            return
-
-        self.player.stop()
+        source = QUrl.fromLocalFile(str(Path(row.path).resolve()))
+        changing = self.player.source() != source
+        if changing:
+            self._pending_seek = None
+            self.player.stop()
+            self.player.setSource(QUrl())
         self._set_active(name)
-        self._pending_seek = seek_ratio
-        self.player.setSource(QUrl.fromLocalFile(row.path))
+        if seconds is not None:
+            self._pending_seek = ("seconds", max(0., float(seconds)))
+        elif seek_ratio is not None:
+            self._pending_seek = ("ratio", max(0., min(1., float(seek_ratio))))
+        if changing:
+            self.player.setSource(source)
+        if not changing and seconds is None and seek_ratio is None and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+            return
+        self._apply_pending_seek()
         self.player.play()
+
+    def _apply_pending_seek(self) -> None:
+        if self.player is None or self._pending_seek is None:
+            return
+        row = self._active_row()
+        if row is None or self.player.source() != QUrl.fromLocalFile(str(Path(row.path).resolve())):
+            return
+        if self.player.mediaStatus() not in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            return
+        kind, value = self._pending_seek
+        duration = self.player.duration()
+        if not duration:
+            return
+        self._pending_seek = None
+        position = int(value * 1000) if kind == "seconds" else int(value * duration)
+        self.player.setPosition(min(duration, position))
+
 
     def seek_stem(self, name: str, ratio: float) -> None:
         self.play_stem(name, seek_ratio=ratio)
@@ -618,11 +685,7 @@ class ResultWindow(QMainWindow):
             return
         if duration and not row.duration:
             row.duration = duration / 1000.0
-        if self._pending_seek is not None and duration:
-            ratio = self._pending_seek
-            self._pending_seek = None
-            self.player.setPosition(int(max(0.0, min(1.0, ratio)) * duration))
-            row.waveform.set_ratio(ratio)
+        self._apply_pending_seek()
         row.set_position(self.player.position() if self.player else 0)
 
     def _on_position(self, position: int) -> None:
@@ -667,16 +730,45 @@ class ResultWindow(QMainWindow):
         if row < 0 or row >= len(self.lyric_lines):
             return
         start = float(self.lyric_lines[row].get("start") or 0)
-        target = "vocals" if "vocals" in self.stem_rows else ("mix" if "mix" in self.stem_rows else None)
-        if not target:
-            return
-        stem_row = self.stem_rows[target]
-        duration = stem_row.duration or (
-            self.player.duration() / 1000 if self.player else 0
-        )
-        ratio = start / duration if duration > 0 else 0.0
+        target = "vocals" if "vocals" in self.stem_rows else self._mix_id
+        if target:
+            self._play_seconds(target, start)
+
+    def _play_seconds(self, target: str, seconds: float) -> None:
         self.tabs.setCurrentWidget(self.player_tab)
-        self.play_stem(target, seek_ratio=ratio)
+        self.play_stem(target, seconds=seconds)
+
+    def _populate_structure(self) -> None:
+        old = self.structure_tab.layout()
+        if old is not None:
+            QWidget().setLayout(old)
+        layout = QVBoxLayout(self.structure_tab)
+        structure = self.result.get("structure") or (self.result.get("stages") or {}).get("structure") or {}
+        self.segments = structure.get("segments") or []
+        summary = QLabel(f"状态：{structure.get('status', '未运行')}　BPM：{_fmt(structure.get('bpm'), 1)}　"
+                         f"拍点：{len(structure.get('beats') or [])}　强拍：{len(structure.get('downbeats') or [])}　"
+                         f"拍位：{len(structure.get('beat_positions') or [])}\n"
+                         f"{structure.get('reason') or structure.get('error') or ''}")
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        self.structure_timeline = StructureTimeline(self.segments, self.result.get("duration"))
+        self.structure_timeline.seekRequested.connect(self._play_structure_seconds)
+        layout.addWidget(self.structure_timeline)
+        self.segments_table = QTableWidget(len(self.segments), 3)
+        self.segments_table.setHorizontalHeaderLabels(["开始", "结束", "片段"])
+        self.segments_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.segments_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        for row, segment in enumerate(self.segments):
+            for col, value in enumerate((_fmt_time(segment.get("start")), _fmt_time(segment.get("end")), str(segment.get("label", "")))):
+                self.segments_table.setItem(row, col, QTableWidgetItem(value))
+        self.segments_table.cellClicked.connect(lambda row, col: self._play_structure_seconds(float(self.segments[row].get("start") or 0)))
+        layout.addWidget(self.segments_table)
+        layout.addWidget(QLabel("点击片段或时间条，在原曲中定位播放。" if self._mix_id else "原曲不可用，无法定位播放。"))
+
+    def _play_structure_seconds(self, seconds: float) -> None:
+        if self._mix_id:
+            self._play_seconds(self._mix_id, seconds)
+
 
     def _populate_rhythm(self) -> None:
         old = self.rhythm_tab.layout()

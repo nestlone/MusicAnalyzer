@@ -141,7 +141,10 @@ RHYTHM_STEM_KEYS = (
 )
 
 
-def build_features_block(rhythm: dict | None, harmony: dict | None, melody: dict | None) -> str:
+def build_features_block(
+    rhythm: dict | None, harmony: dict | None, melody: dict | None,
+    structure: dict | None = None, instruments: dict | None = None,
+) -> str:
     """只把标量摘要给 LLM，避免把节拍/音高数组塞进提示词。"""
     compact: dict = {}
 
@@ -152,6 +155,9 @@ def build_features_block(rhythm: dict | None, harmony: dict | None, melody: dict
                 "tempo_bpm": global_info.get("tempo_bpm"),
                 "beat_count": global_info.get("beat_count"),
                 "duration": global_info.get("duration"),
+                "source": global_info.get("source"),
+                "beat_source": global_info.get("beat_source"),
+                "tempo_source": global_info.get("tempo_source"),
             },
             "stems": {
                 name: {key: stem.get(key) for key in RHYTHM_STEM_KEYS if key in stem}
@@ -184,6 +190,39 @@ def build_features_block(rhythm: dict | None, harmony: dict | None, melody: dict
             if key in melody
         }
 
+    if structure:
+        compact["structure"] = {"status": structure.get("status")}
+        if structure.get("status") == "done":
+            segments = structure.get("segments") or []
+            compact["structure"].update({
+                "bpm": structure.get("bpm"),
+                "segment_count": len(segments),
+                "segments": [
+                    {"start": item.get("start"), "end": item.get("end"),
+                     "label": str(item.get("label", ""))[:80]}
+                    for item in segments[:40]
+                ],
+                "note": "结构标签为模型估计，不是歌词叙事事实。",
+            })
+
+    if instruments:
+        compact["instruments"] = {
+            "status": instruments.get("status"),
+            "note": "参考提取不代表该乐器确实存在；参考轨可重叠，不是互斥分轨，也不可与 stems 相加。",
+            "targets": [
+                {"id": str(item.get("id", ""))[:80],
+                 "label": str(item.get("label", ""))[:80],
+                 "status": item.get("status"), "role": item.get("role")}
+                for item in (instruments.get("targets") or [])[:40]
+            ],
+        }
+    if rhythm and rhythm.get("references"):
+        compact["rhythm"]["references"] = {
+            name: {key: stem.get(key) for key in (*RHYTHM_STEM_KEYS, "label", "role") if key in stem}
+            for name, stem in list(rhythm["references"].items())[:40]
+        }
+        compact["rhythm"]["reference_note"] = "参考提取不代表乐器存在；参考轨可重叠，不能视为互斥 stems。"
+
     return json.dumps(compact, ensure_ascii=False, indent=2)
 
 
@@ -209,5 +248,5 @@ def story_prompt(
         .replace("__DURATION__", f"{duration:.1f}")
         .replace("__FEATURES__", features)
         .replace("__EMOTION__", emotion_text)
-        .replace("__LYRICS__", build_lyrics_plain(lyrics))
+        .replace("__LYRICS__", build_lyrics_block(lyrics))
     )

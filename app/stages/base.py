@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,6 +20,22 @@ def clean_json(value):
     return value
 
 
+def atomic_write_json(path: Path, payload: dict) -> None:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(clean_json(payload), stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 @dataclass
 class Context:
     input_path: Path
@@ -25,6 +43,10 @@ class Context:
     cfg: dict
     emitter: Emitter
     data: dict = field(default_factory=dict)
+    input_sha256: str = ""
+    signatures: dict = field(default_factory=dict)
+    force: bool = False
+    cancel_file: Path | None = None
 
     def dir(self, name: str) -> Path:
         path = self.workdir / name
@@ -33,10 +55,7 @@ class Context:
 
     def save_json(self, name: str, payload: dict) -> Path:
         path = self.workdir / f"{name}.json"
-        path.write_text(
-            json.dumps(clean_json(payload), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        atomic_write_json(path, payload)
         return path
 
     def load_json(self, name: str) -> dict | None:

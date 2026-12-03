@@ -84,8 +84,8 @@ def _analyze_stem(path: str, beats: np.ndarray) -> dict:
 
     if len(beats) > 1:
         distances = np.abs(onsets[:, None] - beats[None, :]).min(axis=1)
-        aligned = float(np.mean(distances < 0.05))
-        syncopation = float(np.mean(distances >= 0.05))
+        aligned = float(np.mean(distances < 0.05)) if onsets.size else None
+        syncopation = float(np.mean(distances >= 0.05)) if onsets.size else None
         intervals = np.diff(beats)
         intervals = intervals[(intervals > 0.1) & (intervals < 3.0)]
         stability = (
@@ -144,6 +144,24 @@ def _vocal_rhythm(lyrics: dict | None, duration: float) -> dict | None:
     }
 
 
+def _structure_grid(structure: dict | None):
+    """Only a completed, finite, increasing grid may replace fallback detection."""
+    if not structure or structure.get("status") != "done":
+        return None
+    try:
+        bpm = float(structure.get("bpm"))
+        beats = np.asarray(structure.get("beats"), dtype=float)
+        if (
+            not np.isfinite(bpm) or bpm <= 0 or beats.ndim != 1
+            or beats.size < 2 or not np.isfinite(beats).all()
+            or (beats < 0).any() or not (np.diff(beats) > 0).all()
+        ):
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return bpm, beats
+
+
 def run(ctx: Context) -> dict:
     emitter = ctx.emitter
     separate = ctx.data.get("separate", {})
@@ -154,7 +172,13 @@ def run(ctx: Context) -> dict:
 
     emitter.stage(STAGE_ID, "running", 0.05, "计算全曲节拍网格")
     y_mix, sr_mix = audio.load_mono(mix, ANALYSIS_SR)
-    global_tempo, global_beats = _beat_track(y_mix, sr_mix)
+    structure_grid = _structure_grid(ctx.data.get("structure"))
+    if structure_grid is not None:
+        global_tempo, global_beats = structure_grid
+        beat_source = tempo_source = "allin1"
+    else:
+        global_tempo, global_beats = _beat_track(y_mix, sr_mix)
+        beat_source = tempo_source = "librosa"
     emitter.log(
         "INFO",
         f"全曲节拍：{global_tempo or 0:.1f} BPM，{len(global_beats)} 个拍点",
@@ -162,11 +186,17 @@ def run(ctx: Context) -> dict:
     )
 
     beatnet_beats = None
-    if ctx.pipeline_cfg.get("use_beatnet") and "drums" in stems:
+    if structure_grid is None and ctx.pipeline_cfg.get("use_beatnet") and "drums" in stems:
         try:
             emitter.log("INFO", "使用 BeatNet 检测鼓轨节拍", stage=STAGE_ID)
-            beatnet_beats = _beatnet_beats(stems["drums"])
-            global_beats = np.asarray([b["t"] for b in beatnet_beats], dtype=float)
+            candidate = _beatnet_beats(stems["drums"])
+            candidate_beats = np.asarray([b["t"] for b in candidate], dtype=float)
+            if (candidate_beats.size < 2 or not np.isfinite(candidate_beats).all()
+                    or (candidate_beats < 0).any() or not (np.diff(candidate_beats) > 0).all()):
+                raise ValueError("无有效 BeatNet 节拍网格")
+            beatnet_beats = candidate
+            global_beats = candidate_beats
+            beat_source = "BeatNet"
             emitter.log(
                 "INFO", f"BeatNet 输出 {len(beatnet_beats)} 个拍点", stage=STAGE_ID
             )
@@ -174,17 +204,33 @@ def run(ctx: Context) -> dict:
             emitter.log("WARN", f"BeatNet 不可用（{exc}），回退 librosa", stage=STAGE_ID)
 
     analysis: dict[str, dict] = {}
-    names = [name for name in ("drums", "bass", "other", "vocals", "piano", "guitar") if name in stems]
-    if not names:
-        names = ["mix"]
+    names = list(stems)
     for index, name in enumerate(names):
         base = 0.15 + 0.7 * index / max(len(names), 1)
         emitter.stage(STAGE_ID, "running", base, f"分析 {name} 轨节奏")
         emitter.log("INFO", f"分析 {name} 轨节奏", stage=STAGE_ID)
         analysis[name] = _analyze_stem(stems[name], global_beats)
 
+    references = {}
+    instruments = ctx.data.get("instruments") or {}
+    if instruments.get("status") == "done":
+        for target in instruments.get("targets") or []:
+            if (target.get("status") != "done" or target.get("role") != "reference"
+                    or not target.get("id") or not target.get("path")):
+                continue
+            try:
+                references[target["id"]] = {
+                    **_analyze_stem(target["path"], global_beats),
+                    "label": target.get("label"), "role": "reference",
+                }
+            except Exception as exc:  # noqa: BLE001
+                emitter.log("WARN", f"参考轨 {target['id']} 分析失败: {exc}", stage=STAGE_ID)
+
     result = {
         "global": {
+            "source": beat_source,
+            "beat_source": beat_source,
+            "tempo_source": tempo_source,
             "tempo_bpm": round(global_tempo, 2) if global_tempo else None,
             "beat_count": int(len(global_beats)),
             "beats": [round(float(x), 3) for x in global_beats[:5000]],
@@ -192,6 +238,7 @@ def run(ctx: Context) -> dict:
             "duration": round(len(y_mix) / sr_mix, 3),
         },
         "stems": analysis,
+        "references": references,
         "vocal_rhythm": _vocal_rhythm(ctx.data.get("asr"), len(y_mix) / sr_mix),
     }
     ctx.save_json(STAGE_ID, result)

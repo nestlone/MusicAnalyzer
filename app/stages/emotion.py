@@ -180,7 +180,10 @@ def run(ctx: Context) -> dict:
     music = _heuristic(rhythm, harmony)
 
     emitter.stage(STAGE_ID, "running", 0.35, "分析歌词情绪")
-    features = prompts.build_features_block(rhythm, harmony, melody)
+    features = prompts.build_features_block(
+        rhythm, harmony, melody,
+        structure=ctx.data.get("structure"), instruments=ctx.data.get("instruments"),
+    )
     lyrics_emotion = _lyrics_emotion(ctx, features, title, duration)
 
     separate = ctx.data.get("separate", {})

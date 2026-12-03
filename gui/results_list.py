@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QFileDialog,
+    QApplication,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -21,23 +20,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.result_index import ResultIndex
 from gui.styles import APP_QSS
 
 
 def _fmt_time(seconds) -> str:
     try:
         seconds = max(0, int(float(seconds)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return "--:--"
     return f"{seconds // 60:02d}:{seconds % 60:02d}"
 
 
 def _fmt_date(value, fallback_ts: float | None = None) -> str:
     if value:
-        try:
-            return str(value).replace("T", " ")[:19]
-        except Exception:
-            pass
+        return str(value).replace("T", " ")[:19]
     if fallback_ts:
         return datetime.fromtimestamp(fallback_ts).strftime("%Y-%m-%d %H:%M:%S")
     return "—"
@@ -52,16 +49,63 @@ def _fmt_num(value, digits=1) -> str:
         return str(value)
 
 
+class _IndexWorker(QObject):
+    rowsReady = Signal(object, object)
+    scanFinished = Signal(int, object)
+    failed = Signal(object, str)
+
+    @Slot(object)
+    def process(self, job: dict) -> None:
+        thread = QThread.currentThread()
+        if thread.isInterruptionRequested():
+            return
+        token = job["token"]
+        index = ResultIndex(job["root"])
+        try:
+            if job["operation"] == "query":
+                self.rowsReady.emit(token, index.query(job["needle"]))
+                return
+            if job["operation"] == "scan":
+                self.rowsReady.emit(token, index.query(job["needle"]))
+                report = index.scan(thread.isInterruptionRequested)
+            else:
+                report = index.rebuild(thread.isInterruptionRequested)
+            self.scanFinished.emit(token[0], report)
+        except Exception as exc:
+            self.failed.emit(token, str(exc))
+            if job["operation"] != "query":
+                self.scanFinished.emit(token[0], {"errors": [str(exc)], "complete": False})
+
+
 class ResultsListWindow(QMainWindow):
+    indexRequested = Signal(object)
+
     def __init__(self, output_root: str | Path, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("分析结果列表")
-        self.resize(1080, 640)
+        self.resize(1240, 640)
         self.setStyleSheet(APP_QSS)
         self.output_root = Path(output_root).resolve()
         self.rows: list[dict] = []
         self.viewer = None
+        self._generation = 0
+        self._revision = 0
         self._build_ui()
+        self._query_timer = QTimer(self)
+        self._query_timer.setSingleShot(True)
+        self._query_timer.setInterval(180)
+        self._query_timer.timeout.connect(self._render)
+        self.search.textChanged.connect(self._search_changed)
+        self._thread = QThread(self)
+        self._worker = _IndexWorker()
+        self._worker.moveToThread(self._thread)
+        self.indexRequested.connect(self._worker.process)
+        self._worker.rowsReady.connect(self._show_rows)
+        self._worker.scanFinished.connect(self._scan_finished)
+        self._worker.failed.connect(self._index_failed)
+        self._thread.finished.connect(self._worker.deleteLater)
+        QApplication.instance().aboutToQuit.connect(self._shutdown)
+        self._thread.start()
         self.refresh()
 
     def _build_ui(self) -> None:
@@ -75,51 +119,45 @@ class ResultsListWindow(QMainWindow):
         title.setObjectName("Title")
         self.path_label = QLabel("")
         self.path_label.setObjectName("Hint")
+        self.path_label.setWordWrap(True)
         header.addWidget(title)
         header.addSpacing(12)
         header.addWidget(self.path_label, 1)
         self.search = QLineEdit()
         self.search.setPlaceholderText("按歌曲名筛选")
-        self.search.setFixedWidth(220)
-        self.search.textChanged.connect(self._render)
+        self.search.setFixedWidth(200)
         header.addWidget(self.search)
-        btn_refresh = QPushButton("刷新")
-        btn_refresh.clicked.connect(self.refresh)
+        self.btn_refresh = QPushButton("刷新")
+        self.btn_refresh.clicked.connect(self.refresh)
+        self.btn_rebuild = QPushButton("重建索引")
+        self.btn_rebuild.clicked.connect(self.rebuild_index)
         btn_folder = QPushButton("打开输出目录")
         btn_folder.clicked.connect(self.open_output_root)
-        header.addWidget(btn_refresh)
+        header.addWidget(self.btn_refresh)
+        header.addWidget(self.btn_rebuild)
         header.addWidget(btn_folder)
         layout.addLayout(header)
 
-        self.table = QTableWidget(0, 7)
+        self.table = QTableWidget(0, 11)
         self.table.setHorizontalHeaderLabels(
-            ["歌曲", "完成时间", "时长", "调式", "BPM", "歌词", "故事"]
+            ["歌曲", "完成时间", "时长", "调式", "BPM", "歌词", "故事", "结构", "参考轨", "状态", "诊断"]
         )
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         header_view = self.table.horizontalHeader()
         header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        header_view.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        header_view.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        header_view.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        header_view.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        header_view.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(1, 150)
-        self.table.setColumnWidth(2, 70)
-        self.table.setColumnWidth(3, 90)
-        self.table.setColumnWidth(4, 70)
-        self.table.setColumnWidth(5, 60)
-        self.table.setColumnWidth(6, 90)
+        self.table.setColumnWidth(0, 150)
+        for column, width in enumerate([150, 60, 85, 60, 50, 85, 65, 60, 80, 100], 1):
+            header_view.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            self.table.setColumnWidth(column, width)
         self.table.cellDoubleClicked.connect(self._open_row)
         layout.addWidget(self.table, 1)
 
+        self.index_status = QLabel("")
+        self.index_status.setObjectName("Hint")
+        layout.addWidget(self.index_status)
         actions = QHBoxLayout()
         btn_open = QPushButton("打开选中结果")
         btn_open.setObjectName("Primary")
@@ -134,101 +172,106 @@ class ResultsListWindow(QMainWindow):
         actions.addWidget(self.count_label)
         layout.addLayout(actions)
 
+    def _request(self, operation: str) -> None:
+        self.indexRequested.emit({
+            "operation": operation,
+            "root": str(self.output_root),
+            "needle": self.search.text(),
+            "token": (self._generation, self._revision),
+        })
+
     def set_output_root(self, output_root: str | Path) -> None:
+        self._generation += 1
         self.output_root = Path(output_root).resolve()
+        self.rows = []
+        self.table.setRowCount(0)
         self.refresh()
 
     def refresh(self) -> None:
-        rows: list[dict] = []
-        root = self.output_root
-        self.path_label.setText(str(root))
-        if root.is_dir():
-            for result_path in root.glob("*/result.json"):
-                try:
-                    data = json.loads(result_path.read_text(encoding="utf-8"))
-                    if not isinstance(data, dict):
-                        continue
-                    story = data.get("story") or {}
-                    harmony = data.get("harmony") or {}
-                    rhythm = data.get("rhythm") or {}
-                    lyrics = data.get("lyrics") or {}
-                    key = harmony.get("key") or {}
-                    if story.get("error"):
-                        story_status = "故事失败"
-                    elif story.get("skipped"):
-                        story_status = "无故事"
-                    elif story.get("confidence"):
-                        story_status = "完成"
-                    else:
-                        story_status = "部分完成"
-                    rows.append(
-                        {
-                            "result": result_path,
-                            "workdir": Path(data.get("workdir") or result_path.parent),
-                            "name": str(
-                                data.get("filename")
-                                or data.get("input")
-                                or result_path.parent.name
-                            ),
-                            "created": data.get("created_at"),
-                            "mtime": result_path.stat().st_mtime,
-                            "duration": data.get("duration"),
-                            "key": f"{key.get('key', '—')} {key.get('scale', '')}".strip(),
-                            "bpm": (rhythm.get("global") or {}).get("tempo_bpm"),
-                            "lyrics": lyrics.get("line_count"),
-                            "story": story_status,
-                        }
-                    )
-                except Exception:
-                    continue
-        rows.sort(
-            key=lambda row: (row["created"] or "", row["mtime"]),
-            reverse=True,
+        self.path_label.setText(str(self.output_root))
+        self.btn_refresh.setEnabled(False)
+        self.btn_rebuild.setEnabled(False)
+        self.index_status.setText("正在后台扫描新增或变化的结果…")
+        self.index_status.setToolTip("")
+        self._request("scan")
+
+    def rebuild_index(self) -> None:
+        answer = QMessageBox.question(
+            self, "重建索引", "只重建 SQLite 摘要索引，不修改原始 JSON 和音频。损坏的数据库会保留备份。是否继续？",
         )
-        self.rows = rows
-        self._render()
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.btn_refresh.setEnabled(False)
+        self.btn_rebuild.setEnabled(False)
+        self.index_status.setText("正在后台重建索引…")
+        self._request("rebuild")
+
+    def _search_changed(self) -> None:
+        self._revision += 1
+        self._query_timer.start()
 
     def _render(self) -> None:
-        needle = self.search.text().strip().lower()
-        visible = [
-            row
-            for row in self.rows
-            if not needle or needle in row["name"].lower()
-        ]
-        self.table.setRowCount(len(visible))
-        for index, row in enumerate(visible):
+        self._request("query")
+
+    @Slot(object, object)
+    def _show_rows(self, token, rows: list[dict]) -> None:
+        if tuple(token) != (self._generation, self._revision):
+            return
+        selected = self._selected_row()
+        selected_path = selected["result"] if selected else None
+        self.rows = rows
+        self.table.setRowCount(len(rows))
+        status_labels = {"done": "完成", "partial": "部分完成", "failed": "失败", "cancelled": "已取消", "invalid": "读取失败"}
+        selection = 0
+        for index, row in enumerate(rows):
             values = [
-                row["name"],
-                _fmt_date(row["created"], row["mtime"]),
-                _fmt_time(row["duration"]),
-                row["key"],
-                _fmt_num(row["bpm"]),
+                row["name"], _fmt_date(row["created"], row["mtime"]),
+                _fmt_time(row["duration"]), row["key"], _fmt_num(row["bpm"]),
                 str(row["lyrics"] if row["lyrics"] is not None else "—"),
-                row["story"],
+                row["story"], row["structure"], str(row["references_count"]),
+                status_labels.get(row["status"], row["status"]),
+                "读取失败" if row["diagnostic"] else "—",
             ]
-            for col, value in enumerate(values):
+            for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
-                item.setToolTip(str(row["result"]))
-                if col == 0:
+                item.setToolTip(row["diagnostic"] or str(row["result"]))
+                if column == 0:
                     item.setData(Qt.ItemDataRole.UserRole, str(row["result"]))
-                self.table.setItem(index, col, item)
-        self.count_label.setText(f"共 {len(visible)} 条结果")
-        if visible:
-            self.table.selectRow(0)
+                self.table.setItem(index, column, item)
+            if row["result"] == selected_path:
+                selection = index
+        self.count_label.setText(f"共 {len(rows)} 条结果")
+        if rows:
+            self.table.selectRow(selection)
+
+    @Slot(int, object)
+    def _scan_finished(self, generation: int, report: dict) -> None:
+        if generation != self._generation:
+            return
+        self.btn_refresh.setEnabled(True)
+        self.btn_rebuild.setEnabled(True)
+        errors = report.get("errors") or []
+        if errors:
+            self.index_status.setText(f"索引扫描有 {len(errors)} 项诊断（悬停查看）；未完成的扫描不会清理旧记录。")
+            self.index_status.setToolTip("\n".join(errors))
+        else:
+            self.index_status.setText(
+                f"索引已更新：{report.get('updated', 0)} 项变化，"
+                f"{report.get('unchanged', 0)} 项未变化，{report.get('deleted', 0)} 项移除。"
+            )
+            self.index_status.setToolTip("")
+        self._render()
+
+    @Slot(object, str)
+    def _index_failed(self, token, message: str) -> None:
+        if tuple(token) != (self._generation, self._revision):
+            return
+        self.index_status.setText("索引不可用，请查看诊断或使用“重建索引”。")
+        self.index_status.setToolTip(message)
 
     def _selected_row(self) -> dict | None:
         index = self.table.currentRow()
-        if index < 0:
-            return None
-        needle = self.search.text().strip().lower()
-        visible = [
-            row
-            for row in self.rows
-            if not needle or needle in row["name"].lower()
-        ]
-        if index >= len(visible):
-            return None
-        return visible[index]
+        return self.rows[index] if 0 <= index < len(self.rows) else None
 
     def _open_row(self, row: int, column: int) -> None:
         self.table.selectRow(row)
@@ -239,46 +282,52 @@ class ResultsListWindow(QMainWindow):
         if not row:
             QMessageBox.information(self, "没有选择", "请先选择一条结果。")
             return
+        if row["diagnostic"]:
+            QMessageBox.warning(self, "结果无法读取", row["diagnostic"])
+            return
         from gui.result_window import ResultWindow
 
-        if self.viewer is None:
-            self.viewer = ResultWindow(row["result"], self)
-        else:
-            self.viewer.load_result(row["result"])
+        try:
+            if self.viewer is None:
+                self.viewer = ResultWindow(row["result"], self)
+            else:
+                self.viewer.load_result(row["result"])
+        except Exception as exc:
+            QMessageBox.warning(self, "结果无法打开", str(exc))
+            return
         self.viewer.show()
         self.viewer.raise_()
         self.viewer.activateWindow()
 
     def open_selected_folder(self) -> None:
         row = self._selected_row()
-        path = row["workdir"] if row else self.output_root
-        if path and Path(path).exists():
-            try:
-                import os
-                import subprocess
-                import sys
-
-                if os.name == "nt":
-                    os.startfile(str(path))  # type: ignore[attr-defined]
-                elif sys.platform == "darwin":
-                    subprocess.Popen(["open", str(path)])
-                else:
-                    subprocess.Popen(["xdg-open", str(path)])
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "无法打开", str(exc))
-        else:
-            QMessageBox.information(self, "目录不存在", str(path))
+        self._open_folder(row["workdir"] if row else self.output_root)
 
     def open_output_root(self) -> None:
-        if self.output_root.is_dir():
-            try:
-                import os
+        self._open_folder(self.output_root)
 
-                os.startfile(str(self.output_root))  # type: ignore[attr-defined]
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "无法打开", str(exc))
-        else:
-            QMessageBox.information(self, "目录不存在", str(self.output_root))
+    def _open_folder(self, path: Path) -> None:
+        if not path.is_dir():
+            QMessageBox.information(self, "目录不存在", str(path))
+            return
+        try:
+            import os
+            import subprocess
+            import sys
+
+            if os.name == "nt":
+                os.startfile(str(path))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except Exception as exc:
+            QMessageBox.warning(self, "无法打开", str(exc))
+
+    def _shutdown(self) -> None:
+        self._thread.requestInterruption()
+        self._thread.quit()
+        self._thread.wait()
 
     def closeEvent(self, event) -> None:
         if self.viewer is not None:

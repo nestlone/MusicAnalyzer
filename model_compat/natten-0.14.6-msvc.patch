@@ -1,0 +1,48 @@
+--- a/src/natten/csrc/cpu/natten_cpu_commons.h
++++ b/src/natten/csrc/cpu/natten_cpu_commons.h
+@@ -70,3 +70,3 @@
+ #define _IN_LAUNCH_DNA_KNS(KS, NS, dilation, NAME, ...)                     \
+-({                                                                                                   \
++do {                                                                                                 \
+     switch (dilation) {                                                                              \
+@@ -124,6 +124,6 @@
+     }                                                                                                \
+-})
++} while (0)
+
+ #define LAUNCH_DNA_KNS(kernel_size, dilation, NAME, ...)                 \
+-({                                                                                                   \
++do {                                                                                                 \
+     switch (kernel_size) {                                                                           \
+@@ -151,2 +151,2 @@
+     }                                                                                                \
+-})
++} while (0)
+--- a/src/natten/csrc/cpu/natten1dav_cpu_kernel.cpp
++++ b/src/natten/csrc/cpu/natten1dav_cpu_kernel.cpp
+@@ -71,3 +71,3 @@
+             Vec a = Vec(attn.data()[attnOffset]);
+-            at::vec::map2([a](Vec& x, Vec& y) { return fmadd(a, x, y); }, _oaddr, _vaddr, _oaddr, dim);
++            at::vec::map2([a](const Vec& x, const Vec& y) { return fmadd(a, x, y); }, _oaddr, _vaddr, _oaddr, dim);
+             ++attnOffset;
+--- a/src/natten/csrc/cpu/natten2dav_cpu_kernel.cpp
++++ b/src/natten/csrc/cpu/natten2dav_cpu_kernel.cpp
+@@ -77,3 +77,3 @@
+             Vec a = Vec(attn.data()[attnOffset]);
+-            at::vec::map2([a](Vec& x, Vec& y) { return fmadd(a, x, y); }, _oaddr, _vaddr, _oaddr, dim);
++            at::vec::map2([a](const Vec& x, const Vec& y) { return fmadd(a, x, y); }, _oaddr, _vaddr, _oaddr, dim);
+             ++attnOffset;
+--- a/src/natten/csrc/cpu/natten1dqkrpb_cpu_kernel.cpp
++++ b/src/natten/csrc/cpu/natten1dqkrpb_cpu_kernel.cpp
+@@ -76,3 +76,3 @@
+                 updt = at::vec::fmadd(Vec::loadu(_qaddr + d1), Vec::loadu(_kaddr + d1), updt);
+-            scalar_t sum_val = at::vec::vec_reduce_all([](Vec& x, Vec& y) { return x + y; }, updt, Vec::size());
++            scalar_t sum_val = at::vec::vec_reduce_all([](const Vec& x, const Vec& y) { return x + y; }, updt, Vec::size());
+             for (; d1 < dim; ++d1)
+--- a/src/natten/csrc/cpu/natten2dqkrpb_cpu_kernel.cpp
++++ b/src/natten/csrc/cpu/natten2dqkrpb_cpu_kernel.cpp
+@@ -83,3 +83,3 @@
+                 updt = at::vec::fmadd(Vec::loadu(_qaddr + d1), Vec::loadu(_kaddr + d1), updt);
+-            scalar_t sum_val = at::vec::vec_reduce_all([](Vec& x, Vec& y) { return x + y; }, updt, Vec::size());
++            scalar_t sum_val = at::vec::vec_reduce_all([](const Vec& x, const Vec& y) { return x + y; }, updt, Vec::size());
+             for (; d1 < dim; ++d1)

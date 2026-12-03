@@ -99,7 +99,8 @@ def run(ctx: Context) -> dict:
     duration = ctx.data["prepare"]["duration"]
     title = ctx.input_path.stem
     features = prompts.build_features_block(
-        ctx.data.get("rhythm"), ctx.data.get("harmony"), ctx.data.get("melody")
+        ctx.data.get("rhythm"), ctx.data.get("harmony"), ctx.data.get("melody"),
+        structure=ctx.data.get("structure"), instruments=ctx.data.get("instruments"),
     )
     emitter.stage(STAGE_ID, "running", 0.15, "构建叙事分析提示词")
     user_prompt = prompts.story_prompt(

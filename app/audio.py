@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import queue
 import re
+import signal
+import threading
+import time
 import shutil
 import subprocess
 import sys
@@ -142,8 +146,13 @@ def run_streamed(
     cwd: str | Path | None = None,
     timeout: int | None = None,
     progress_from_percent: bool = False,
+    on_line=None,
+    cancel_file: str | Path | None = None,
 ) -> int:
-    """运行子进程，逐行转成日志/进度事件。"""
+    from .model_runtime import check_cancelled
+
+    cancel_file = cancel_file or getattr(emitter, "cancel_file", None)
+    check_cancelled(cancel_file)
     emitter.log("INFO", "执行: " + " ".join(cmd), stage=stage_id)
     proc = subprocess.Popen(
         cmd,
@@ -154,26 +163,62 @@ def run_streamed(
         encoding="utf-8",
         errors="replace",
         creationflags=CREATE_NO_WINDOW,
+        start_new_session=os.name != "nt",
     )
-    assert proc.stdout is not None
+    lines = queue.Queue()
+
+    def read_output():
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout if timeout is not None else None
     last_percent = -1
-    for raw_line in iter(proc.stdout.readline, ""):
-        line = raw_line.rstrip()
-        if not line:
-            continue
-        if progress_from_percent:
-            match = re.search(r"(\d{1,3})%", line)
-            if match:
-                percent = min(100, int(match.group(1)))
-                if percent != last_percent:
-                    last_percent = percent
-                    emitter.stage(
-                        stage_id, "running", 0.1 + 0.8 * percent / 100.0
-                    )
-                continue
-        emitter.log("INFO", line, stage=stage_id)
     try:
-        return proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise RuntimeError(f"子进程超时：{' '.join(cmd)}")
+        output_closed = False
+        while not output_closed or proc.poll() is None:
+            check_cancelled(cancel_file)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RuntimeError(f"子进程超时：{' '.join(cmd)}")
+            try:
+                raw_line = lines.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if raw_line is None:
+                output_closed = True
+                continue
+            line = raw_line.rstrip()
+            if not line or (on_line is not None and on_line(line)):
+                continue
+            if progress_from_percent:
+                match = re.search(r"(\d{1,3})%", line)
+                if match:
+                    percent = min(100, int(match.group(1)))
+                    if percent != last_percent:
+                        last_percent = percent
+                        emitter.stage(stage_id, "running", 0.1 + 0.8 * percent / 100.0)
+                    continue
+            emitter.log("INFO", line, stage=stage_id)
+        return proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+        raise
+    finally:
+        reader.join(timeout=1)
+        if not reader.is_alive():
+            proc.stdout.close()

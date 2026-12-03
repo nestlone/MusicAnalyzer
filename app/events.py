@@ -9,8 +9,9 @@ from pathlib import Path
 class Emitter:
     """把进度、日志和结果以 JSON Lines 写到 stdout，GUI 逐行解析。"""
 
-    def __init__(self, log_path: str | Path | None = None) -> None:
+    def __init__(self, log_path: str | Path | None = None, cancel_file: str | Path | None = None) -> None:
         self._lock = threading.Lock()
+        self.cancel_file = Path(cancel_file) if cancel_file else None
         self.log_path = Path(log_path) if log_path else None
         if self.log_path:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -53,5 +54,5 @@ class Emitter:
     def result(self, path: str, summary: dict | None = None) -> None:
         self.emit("result", path=path, summary=summary or {})
 
-    def done(self) -> None:
-        self.emit("done")
+    def done(self, status: str = "done") -> None:
+        self.emit("done", status=status)
