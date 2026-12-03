@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import importlib
+import importlib.util
+import os
 import re
+import subprocess
 import sys
 import types
 from pathlib import Path
@@ -20,7 +24,7 @@ def _tempo(onset_env, sr: int) -> float | None:
     try:
         value = librosa.feature.rhythm.tempo(onset_envelope=onset_env, sr=sr)
     except Exception:
-        value = librosa.beat.tempo(onset_envelope=onset_env, sr=sr)
+        value = librosa.feature.tempo(onset_envelope=onset_env, sr=sr)
     arr = np.atleast_1d(value).astype(float)
     return float(arr[0]) if arr.size else None
 
@@ -34,6 +38,29 @@ def _beat_track(y, sr: int):
         float(tempo_arr[0]) if tempo_arr.size else None,
         np.asarray(beats, dtype=float),
     )
+
+
+def _ensure_beatnet(emitter, downloads: dict) -> None:
+    if importlib.util.find_spec("BeatNet") is not None:
+        return
+    emitter.log("INFO", "BeatNet 未安装，正在当前 Python 环境中自动安装", stage=STAGE_ID)
+    pip_index = os.environ.get("PIP_INDEX_URL", "").strip()
+    if not pip_index:
+        from ..net_sources import pick_pip
+
+        pip_index = pick_pip(downloads.get("mirror_mode", "auto"))
+    result = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--index-url", pip_index, "BeatNet"],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if result.returncode:
+        raise RuntimeError(f"BeatNet 自动安装失败（pip 退出码 {result.returncode}）")
+    importlib.invalidate_caches()
+    if importlib.util.find_spec("BeatNet") is None:
+        raise RuntimeError("BeatNet 安装完成后仍无法导入")
+    emitter.log("INFO", "BeatNet 自动安装完成", stage=STAGE_ID)
 
 
 def _beatnet_beats(path: str) -> list[dict]:
@@ -189,6 +216,7 @@ def run(ctx: Context) -> dict:
     if structure_grid is None and ctx.pipeline_cfg.get("use_beatnet") and "drums" in stems:
         try:
             emitter.log("INFO", "使用 BeatNet 检测鼓轨节拍", stage=STAGE_ID)
+            _ensure_beatnet(emitter, ctx.cfg.get("downloads", {}))
             candidate = _beatnet_beats(stems["drums"])
             candidate_beats = np.asarray([b["t"] for b in candidate], dtype=float)
             if (candidate_beats.size < 2 or not np.isfinite(candidate_beats).all()
@@ -211,21 +239,6 @@ def run(ctx: Context) -> dict:
         emitter.log("INFO", f"分析 {name} 轨节奏", stage=STAGE_ID)
         analysis[name] = _analyze_stem(stems[name], global_beats)
 
-    references = {}
-    instruments = ctx.data.get("instruments") or {}
-    if instruments.get("status") == "done":
-        for target in instruments.get("targets") or []:
-            if (target.get("status") != "done" or target.get("role") != "reference"
-                    or not target.get("id") or not target.get("path")):
-                continue
-            try:
-                references[target["id"]] = {
-                    **_analyze_stem(target["path"], global_beats),
-                    "label": target.get("label"), "role": "reference",
-                }
-            except Exception as exc:  # noqa: BLE001
-                emitter.log("WARN", f"参考轨 {target['id']} 分析失败: {exc}", stage=STAGE_ID)
-
     result = {
         "global": {
             "source": beat_source,
@@ -238,7 +251,6 @@ def run(ctx: Context) -> dict:
             "duration": round(len(y_mix) / sr_mix, 3),
         },
         "stems": analysis,
-        "references": references,
         "vocal_rhythm": _vocal_rhythm(ctx.data.get("asr"), len(y_mix) / sr_mix),
     }
     ctx.save_json(STAGE_ID, result)

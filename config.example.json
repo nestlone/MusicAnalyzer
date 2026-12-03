@@ -12,7 +12,7 @@
     "thinking": true,
     "thinking_param": "thinking",
     "temperature": 0.4,
-    "max_tokens": 8192,
+    "max_tokens": 50000,
     "timeout": 300
   },
   "pipeline": {
@@ -22,10 +22,7 @@
     "roformer_model": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
     "allow_no_separation": false,
     "enable_audio_emotion": false,
-    "enable_instruments": true,
     "enable_structure": true,
-    "sam_chunk_seconds": 30,
-    "sam_overlap_seconds": 2,
     "model_python": "",
     "use_beatnet": false,
     "device": "auto",

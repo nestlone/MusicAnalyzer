@@ -5,8 +5,6 @@ import os
 from copy import deepcopy
 from pathlib import Path
 
-from .instrument_targets import SAM_MODEL, SAM_MODEL_REVISION
-
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config.json"
 
@@ -24,7 +22,7 @@ DEFAULTS = {
         "thinking": True,
         "thinking_param": "thinking",
         "temperature": 0.4,
-        "max_tokens": 8192,
+        "max_tokens": 50000,
         "timeout": 300,
     },
     "pipeline": {
@@ -34,10 +32,7 @@ DEFAULTS = {
         "roformer_model": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
         "allow_no_separation": False,
         "enable_audio_emotion": False,
-        "enable_instruments": True,
         "enable_structure": True,
-        "sam_chunk_seconds": 30,
-        "sam_overlap_seconds": 2,
         "model_python": "",
         "use_beatnet": False,
         "device": "auto",
@@ -79,6 +74,12 @@ def load_config(path: str | os.PathLike | None = None) -> dict:
                 cfg = _deep_merge(cfg, loaded)
         except Exception:
             pass
+
+    cfg["pipeline"].pop("enable_instruments", None)
+    cfg["pipeline"].pop("sam_model", None)
+    cfg["pipeline"].pop("sam_revision", None)
+    cfg["pipeline"].pop("sam_chunk_seconds", None)
+    cfg["pipeline"].pop("sam_overlap_seconds", None)
 
     soniox_key = _env_first("SONIOX_API_KEY", "SNX_KEY")
     llm_key = _env_first("DEEPSEEK_API_KEY", "DS_KEY")

@@ -105,6 +105,10 @@ def resolve(mode: str = "auto", timeout: float = 3.0) -> dict:
     }
 
 
+def pick_pip(mode: str = "auto", timeout: float = 2.5) -> str:
+    return _pick("pip", mode, timeout)[1]
+
+
 def pick_hf(mode: str = "auto", timeout: float = 2.5) -> str:
     return _pick("hf", mode, timeout)[1]
 

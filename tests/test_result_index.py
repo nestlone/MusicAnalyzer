@@ -39,6 +39,24 @@ def test_legacy_summary_and_path_contract(tmp_path):
     assert isinstance(row["workdir"], type(tmp_path))
 
 
+def test_story_summary_does_not_require_confidence(tmp_path):
+    path = tmp_path / "result.json"
+    summary = result_index.summarize(
+        {"filename": "new story", "story": {"status": "done", "story_summary": "A story."}}, path
+    )
+    assert summary["story"] == "完成"
+
+    failed = result_index.summarize(
+        {"filename": "failed story", "story": {"status": "failed", "error": "parse error"}}, path
+    )
+    assert failed["story"] == "故事失败"
+
+    skipped = result_index.summarize(
+        {"filename": "skipped story", "story": {"skipped": True}}, path
+    )
+    assert skipped["story"] == "无故事"
+
+
 def test_unchanged_scan_does_not_decode_json(tmp_path, monkeypatch):
     write_result(tmp_path, filename="cached")
     index = ResultIndex(tmp_path)

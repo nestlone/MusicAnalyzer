@@ -33,6 +33,36 @@ class RunnerTests(unittest.TestCase):
             status = runner.run(args)
         return status, Path(cfg["pipeline"]["output_dir"])
 
+    def test_default_pipeline_excludes_sam_and_ignores_legacy_settings(self):
+        from app.config import load_config
+        from app.cache import DEPENDENCIES, PIPELINE_KEYS
+
+        self.assertNotIn("instruments", [stage_id for stage_id, _, _ in runner.STAGES])
+        self.assertNotIn("instruments", DEPENDENCIES)
+        self.assertNotIn("instruments", DEPENDENCIES["rhythm"])
+        self.assertNotIn("instruments", DEPENDENCIES["emotion"])
+        self.assertNotIn("instruments", DEPENDENCIES["story"])
+        self.assertNotIn("instruments", PIPELINE_KEYS)
+        config_path = self.root / "legacy-config.json"
+        config_path.write_text(json.dumps({"pipeline": {
+            "enable_instruments": True, "sam_model": "old", "sam_revision": "old",
+            "sam_chunk_seconds": 30, "sam_overlap_seconds": 2,
+        }}), encoding="utf-8")
+        cfg = load_config(config_path)
+        self.assertNotIn("enable_instruments", cfg["pipeline"])
+        self.assertNotIn("sam_model", cfg["pipeline"])
+        self.assertNotIn("sam_revision", cfg["pipeline"])
+        self.assertNotIn("sam_chunk_seconds", cfg["pipeline"])
+        self.assertNotIn("sam_overlap_seconds", cfg["pipeline"])
+
+    def test_new_results_omit_instruments(self):
+        prepare = lambda ctx: {"mix_path": str(self.input), "duration": 3.0}
+        _, output = self.run_with_stages([("prepare", "预处理", prepare)])
+        result_path = next(output.glob("*/result.json"))
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        self.assertNotIn("instruments", result)
+        self.assertNotIn("instruments", result["stages"])
+
     def test_separate_fallback_is_persisted_and_reports_partial(self):
         prepare = lambda ctx: {"mix_path": str(self.input), "duration": 3.0}
 

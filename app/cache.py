@@ -4,21 +4,20 @@ import hashlib
 import json
 from pathlib import Path
 
-from .instrument_targets import ALLIN1_SOURCE_REVISION, TARGETS
+from .model_versions import ALLIN1_SOURCE_REVISION
 
 CACHE_VERSION = 1
 DEPENDENCIES = {
-    "prepare": (), "separate": ("prepare",), "instruments": ("prepare",),
+    "prepare": (), "separate": ("prepare",),
     "asr": ("separate",), "structure": ("prepare",),
-    "rhythm": ("separate", "instruments", "asr", "structure"),
+    "rhythm": ("separate", "asr", "structure"),
     "harmony": ("separate",), "melody": ("separate",),
-    "emotion": ("asr", "rhythm", "harmony", "melody", "structure", "instruments"),
-    "story": ("emotion", "asr", "rhythm", "harmony", "melody", "structure", "instruments"),
+    "emotion": ("asr", "rhythm", "harmony", "melody", "structure"),
+    "story": ("emotion", "asr", "rhythm", "harmony", "melody", "structure"),
 }
 PIPELINE_KEYS = {
     "prepare": (),
     "separate": ("separator", "demucs_model", "refine_stems", "roformer_model", "allow_no_separation", "device"),
-    "instruments": ("enable_instruments", "sam_model", "sam_revision", "sam_chunk_seconds", "sam_overlap_seconds", "model_python", "device"),
     "structure": ("enable_structure", "model_python", "device"),
     "rhythm": ("use_beatnet",), "harmony": (), "melody": (),
     "asr": (), "emotion": ("enable_audio_emotion", "device"), "story": (),
@@ -44,16 +43,20 @@ def stage_signature(ctx, stage_id: str) -> str:
         config["soniox"] = {k: v for k, v in ctx.cfg.get("soniox", {}).items() if k != "api_key"}
     if stage_id in {"emotion", "story"}:
         config["llm"] = {k: v for k, v in ctx.cfg.get("llm", {}).items() if k != "api_key"}
-    if stage_id == "instruments":
-        config["targets"] = TARGETS
     if stage_id == "structure":
         config["source"] = ALLIN1_SOURCE_REVISION
     source = Path(__file__).parent / "stages" / f"{stage_id}.py"
     implementations = [source, Path(__file__), Path(__file__).parent / "audio.py"]
-    if stage_id in {"instruments", "structure"}:
+    if stage_id == "structure":
         implementations += [Path(__file__).parent / "model_worker.py", Path(__file__).parent / "model_runtime.py"]
     if stage_id in {"emotion", "story"}:
-        implementations += [Path(__file__).parent / "prompts.py"]
+        implementations += [Path(__file__).parent / "prompts.py", Path(__file__).parent / "llm.py"]
+    if stage_id == "emotion" and pipeline.get("enable_audio_emotion"):
+        import importlib.util
+
+        config["audio_emotion_dependencies"] = {
+            name: importlib.util.find_spec(name) is not None for name in ("torch", "transformers")
+        }
     return digest({
         "version": CACHE_VERSION, "input": ctx.input_sha256, "config": config,
         "implementation": [file_digest(path) for path in implementations],
@@ -79,15 +82,13 @@ def cache_ok(stage_id: str, payload, signature: str) -> bool:
         return False
     if payload.get("error") or payload.get("skipped") or payload.get("status") in {"partial", "blocked", "failed", "cancelled", "error"}:
         return False
+    if stage_id == "emotion":
+        audio = (payload.get("sources") or {}).get("audio") or {}
+        if payload.get("audio_emotion_requested") and not audio.get("enabled"):
+            return False
     if stage_id == "prepare":
         return audio_valid(payload.get("mix_path"))
     if stage_id == "separate":
         stems = payload.get("stems") or {}
         return bool(stems) and all(audio_valid(path) for path in stems.values())
-    if stage_id == "instruments":
-        targets = payload.get("targets") or []
-        return len(targets) == len(TARGETS) and all(
-            target.get("status") == "done" and audio_valid(target.get("path"), frames=target.get("frames"), sample_rate=target.get("sample_rate"), channels=target.get("channels"))
-            for target in targets
-        )
     return True

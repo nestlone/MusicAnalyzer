@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import html
 import importlib.util
 import json
 import os
@@ -10,18 +9,19 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent
+from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, QRectF, QSize, Qt, QSettings, QThread, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
-    QComboBox,
     QFileDialog,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -29,7 +29,6 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -59,7 +58,6 @@ SUPPORTED = {
 STAGES = [
     ("prepare", "预处理"),
     ("separate", "分轨"),
-    ("instruments", "乐器参考轨"),
     ("asr", "歌词转写"),
     ("structure", "曲式结构"),
     ("rhythm", "节奏/节拍"),
@@ -82,13 +80,155 @@ STATUS_STYLE = {
     "cancel": ("取消", "#8a91a3"),
 }
 
-LOG_COLORS = {
-    "INFO": "#c9d6e8",
-    "WARN": "#f1c27d",
-    "ERROR": "#ff7b8a",
-    "DEBUG": "#8b98ab",
-    "RAW": "#9aa7bb",
-}
+class CircularProgressBar(QWidget):
+    COLORS = {
+        "pending": "#d6a500",
+        "running": "#e0a000",
+        "partial": "#e0a000",
+        "blocked": "#e0a000",
+        "warning": "#e0a000",
+        "done": "#208a4c",
+        "skipped": "#208a4c",
+        "error": "#c62828",
+        "failed": "#c62828",
+        "cancel": "#c62828",
+    }
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.value = 0
+        self.status = "pending"
+        self.setFixedSize(42, 42)
+        self.setToolTip("等待中")
+
+    def set_progress(self, value: int, status: str) -> None:
+        self.value = max(0, min(100, int(value)))
+        self.status = status
+        self.setToolTip(f"{STATUS_STYLE.get(status, STATUS_STYLE['pending'])[0]} · {self.value}%")
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor(self.COLORS.get(self.status, self.COLORS["pending"]))
+        pen = QPen(color, 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        rect = QRectF(5, 5, self.width() - 10, self.height() - 10)
+        pen.setColor(QColor(color.red(), color.green(), color.blue(), 55))
+        painter.setPen(pen)
+        painter.drawArc(rect, 0, 360 * 16)
+        pen.setColor(color)
+        painter.setPen(pen)
+        painter.drawArc(rect, 90 * 16, -int(360 * 16 * self.value / 100))
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, f"{self.value}%")
+
+
+class ElidedLabel(QLabel):
+    def __init__(self, text: str, parent=None) -> None:
+        super().__init__(parent)
+        self.full_text = text
+        self.setMinimumWidth(0)
+        self.setToolTip(text)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self._update_elided_text()
+
+    def set_full_text(self, text: str) -> None:
+        self.full_text = text
+        self.setToolTip(text)
+        self._update_elided_text()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_elided_text()
+
+    def _update_elided_text(self) -> None:
+        self.setText(QFontMetrics(self.font()).elidedText(
+            self.full_text, Qt.TextElideMode.ElideMiddle, max(0, self.width())
+        ))
+
+
+class QueueSongCard(QFrame):
+    clicked = Signal()
+    doubleClicked = Signal()
+
+    def __init__(self, entry: dict, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("SongQueueCard")
+        self.setProperty("selected", False)
+        self.setMouseTracking(True)
+        self.setMinimumHeight(66)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 7, 9, 7)
+        layout.setSpacing(9)
+
+        details = QVBoxLayout()
+        details.setContentsMargins(0, 0, 0, 0)
+        details.setSpacing(3)
+        self.title_label = ElidedLabel(entry["path"].stem)
+        self.title_label.setObjectName("QueueSongTitle")
+        self.status_label = QLabel()
+        self.status_label.setObjectName("QueueSongStatus")
+        details.addWidget(self.title_label)
+        details.addWidget(self.status_label)
+        layout.addLayout(details, 1)
+
+        self.progress = CircularProgressBar()
+        self.progress.setFixedSize(36, 36)
+        layout.addWidget(self.progress)
+
+        self.open_button = QPushButton("查看")
+        self.open_button.setObjectName("QueueResultButton")
+        self.open_button.setFixedWidth(54)
+        self.open_button.clicked.connect(self._open_result)
+        layout.addWidget(self.open_button)
+
+        self.title_label.installEventFilter(self)
+        self.status_label.installEventFilter(self)
+        self.progress.installEventFilter(self)
+        self.update_entry(entry)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.MouseButtonPress:
+            self.clicked.emit()
+        elif event.type() == QEvent.Type.MouseButtonDblClick:
+            self.clicked.emit()
+            self.doubleClicked.emit()
+        return super().eventFilter(watched, event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            self.doubleClicked.emit()
+        super().mouseDoubleClickEvent(event)
+
+    def _open_result(self) -> None:
+        self.clicked.emit()
+        self.openRequested.emit(self.open_button.property("resultPath"))
+
+    openRequested = Signal(str)
+
+    def set_selected(self, selected: bool) -> None:
+        self.setProperty("selected", selected)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def update_entry(self, entry: dict) -> None:
+        path = entry["path"]
+        self.title_label.set_full_text(path.stem)
+        self.title_label.setToolTip(str(path))
+        status = entry.get("status", "pending")
+        label = STATUS_STYLE.get(status, STATUS_STYLE["pending"])[0]
+        self.status_label.setText(label)
+        self.progress.set_progress(entry.get("progress", 0), status)
+        result = entry.get("result") or ""
+        self.open_button.setProperty("resultPath", result)
+        self.open_button.setToolTip(result or "分析完成后可查看结果")
+        self.open_button.setEnabled(bool(result and Path(result).is_file()))
 
 
 class DropZone(QFrame):
@@ -212,6 +352,11 @@ class MainWindow(QMainWindow):
         self.results_window = None
         self.version_dialog = None
         self.contact_dialog = None
+        self._ui_settings = QSettings()
+        self._splitter_save_timer = QTimer(self)
+        self._splitter_save_timer.setSingleShot(True)
+        self._splitter_save_timer.setInterval(250)
+        self._splitter_save_timer.timeout.connect(self._save_splitter_state)
 
         self.setWindowTitle("Music Analyzer · 音乐分析流水线")
         self.resize(1240, 880)
@@ -234,14 +379,21 @@ class MainWindow(QMainWindow):
         self._detect_device()
         self._ensure_ffmpeg()
 
+    def _schedule_splitter_save(self, *_args) -> None:
+        self._splitter_save_timer.start()
+
+    def _save_splitter_state(self) -> None:
+        if hasattr(self, "main_splitter"):
+            self._ui_settings.setValue("ui/main_splitter_state", self.main_splitter.saveState())
+
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
         outer = QHBoxLayout(central)
         outer.setContentsMargins(14, 12, 14, 8)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        outer.addWidget(splitter)
+        self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        outer.addWidget(self.main_splitter)
 
         left = QWidget()
         left_layout = QVBoxLayout(left)
@@ -272,40 +424,6 @@ class MainWindow(QMainWindow):
         pick_row.addWidget(self.btn_pick_folder)
         pick_row.addStretch(1)
         left_layout.addLayout(pick_row)
-
-        self.batch_group = QGroupBox("批量队列")
-        batch_layout = QVBoxLayout(self.batch_group)
-        batch_layout.setContentsMargins(8, 8, 8, 8)
-        self.batch_table = QTableWidget(0, 3)
-        self.batch_table.setHorizontalHeaderLabels(["文件", "状态", "结果"])
-        self.batch_table.verticalHeader().setVisible(False)
-        self.batch_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.batch_table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.batch_table.setSelectionMode(
-            QAbstractItemView.SelectionMode.SingleSelection
-        )
-        self.batch_table.setMinimumHeight(90)
-        self.batch_table.setMaximumHeight(110)
-        batch_header = self.batch_table.horizontalHeader()
-        batch_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        batch_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        batch_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.batch_table.setColumnWidth(1, 90)
-        self.batch_table.cellDoubleClicked.connect(self._open_batch_row)
-        batch_layout.addWidget(self.batch_table)
-        batch_actions = QHBoxLayout()
-        self.btn_remove_batch = QPushButton("移除选中")
-        self.btn_remove_batch.clicked.connect(self.remove_selected_batch)
-        self.btn_clear_batch = QPushButton("清空队列")
-        self.btn_clear_batch.clicked.connect(self.clear_batch)
-        batch_actions.addWidget(self.btn_remove_batch)
-        batch_actions.addWidget(self.btn_clear_batch)
-        batch_actions.addStretch(1)
-        batch_layout.addLayout(batch_actions)
-        self.batch_group.setVisible(False)
-        left_layout.addWidget(self.batch_group)
 
         controls = QHBoxLayout()
         self.btn_start = QPushButton("开始分析")
@@ -385,33 +503,53 @@ class MainWindow(QMainWindow):
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setSpacing(8)
-        log_header = QHBoxLayout()
-        log_title = QLabel("运行日志")
-        log_title.setObjectName("Title")
-        self.log_filter = QComboBox()
-        self.log_filter.addItem("全部", "all")
-        self.log_filter.addItem("警告", "warn")
-        self.log_filter.addItem("错误", "error")
-        self.log_filter.currentIndexChanged.connect(self._rerender_logs)
-        btn_clear = QPushButton("清空")
-        btn_clear.clicked.connect(self.clear_logs)
-        btn_open_log = QPushButton("打开日志文件")
-        btn_open_log.clicked.connect(self.open_log_file)
-        log_header.addWidget(log_title)
-        log_header.addStretch(1)
-        log_header.addWidget(self.log_filter)
-        log_header.addWidget(btn_clear)
-        log_header.addWidget(btn_open_log)
-        right_layout.addLayout(log_header)
-        self.log_view = QTextEdit()
-        self.log_view.setReadOnly(True)
-        right_layout.addWidget(self.log_view, 1)
+        queue_header = QHBoxLayout()
+        queue_title = QLabel("歌曲列表")
+        queue_title.setObjectName("Title")
+        self.queue_count = QLabel("共 0 首")
+        self.queue_count.setObjectName("Hint")
+        queue_header.addWidget(queue_title)
+        queue_header.addStretch(1)
+        queue_header.addWidget(self.queue_count)
+        right_layout.addLayout(queue_header)
 
-        splitter.addWidget(left)
-        splitter.addWidget(right)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([840, 380])
+        self.batch_group = QWidget()
+        queue_layout = QVBoxLayout(self.batch_group)
+        queue_layout.setContentsMargins(0, 0, 0, 0)
+        self.batch_list = QListWidget()
+        self.batch_list.setObjectName("SongQueueList")
+        self.batch_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.batch_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.batch_list.setSpacing(5)
+        self.batch_list.currentRowChanged.connect(self._queue_selection_changed)
+        queue_layout.addWidget(self.batch_list, 1)
+
+        queue_controls = QHBoxLayout()
+        self.btn_remove_batch = QPushButton("移除选中")
+        self.btn_remove_batch.setEnabled(False)
+        self.btn_remove_batch.clicked.connect(self.remove_selected_batch)
+        self.btn_clear_batch = QPushButton("清空队列")
+        self.btn_clear_batch.setEnabled(False)
+        self.btn_clear_batch.clicked.connect(self.clear_batch)
+        queue_controls.addWidget(self.btn_remove_batch)
+        queue_controls.addWidget(self.btn_clear_batch)
+        queue_controls.addStretch(1)
+        queue_layout.addLayout(queue_controls)
+        right_layout.addWidget(self.batch_group, 1)
+
+        self.btn_copy_log = QPushButton("复制日志路径")
+        self.btn_copy_log.setEnabled(False)
+        self.btn_copy_log.clicked.connect(self.copy_log_path)
+        right_layout.addWidget(self.btn_copy_log, 0, Qt.AlignmentFlag.AlignRight)
+
+        self.main_splitter.addWidget(left)
+        self.main_splitter.addWidget(right)
+        self.main_splitter.setStretchFactor(0, 3)
+        self.main_splitter.setStretchFactor(1, 2)
+        self.main_splitter.splitterMoved.connect(self._schedule_splitter_save)
+        saved_splitter_state = self._ui_settings.value("ui/main_splitter_state")
+        if not saved_splitter_state or not self.main_splitter.restoreState(saved_splitter_state):
+            self.main_splitter.setSizes([710, 500])
 
         self.status_label = QLabel("就绪")
         self.elapsed_label = QLabel("耗时 00:00")
@@ -475,7 +613,7 @@ class MainWindow(QMainWindow):
             ("soundfile", importlib.util.find_spec("soundfile") is not None, "pip install soundfile"),
             ("torch", importlib.util.find_spec("torch") is not None, "pip install torch"),
             ("transformers", importlib.util.find_spec("transformers") is not None, "可选：音频情感模型"),
-            ("BeatNet", importlib.util.find_spec("BeatNet") is not None, "可选：更准的鼓轨节拍"),
+            ("BeatNet", importlib.util.find_spec("BeatNet") is not None, "启用鼓轨节拍检测时会自动安装"),
         ]
         for name, ok, hint in checks:
             if ok:
@@ -636,7 +774,7 @@ class MainWindow(QMainWindow):
                 continue
             existing.add(key)
             self.batch_queue.append(
-                {"path": path, "status": "pending", "result": ""}
+                {"path": path, "status": "pending", "result": "", "progress": 0}
             )
             added.append(path)
         if not added:
@@ -654,7 +792,7 @@ class MainWindow(QMainWindow):
 
     def _update_queue_ui(self) -> None:
         count = len(self.batch_queue)
-        self.batch_group.setVisible(count > 1 or self.batch_active)
+        self.queue_count.setText(f"共 {count} 首")
         self._refresh_batch_table()
         if count == 0:
             self.file_label.setText("未选择文件")
@@ -677,40 +815,56 @@ class MainWindow(QMainWindow):
         self.btn_pick_files.setEnabled(not self.running)
         self.btn_pick_folder.setEnabled(not self.running)
         self.btn_clear_batch.setEnabled(not self.running and count > 0)
-        self.btn_remove_batch.setEnabled(not self.running and count > 0)
+        self.btn_remove_batch.setEnabled(not self.running and self.batch_list.currentRow() >= 0)
+
+    def _queue_selection_changed(self, row: int) -> None:
+        for index in range(self.batch_list.count()):
+            card = self.batch_list.itemWidget(self.batch_list.item(index))
+            if isinstance(card, QueueSongCard):
+                card.set_selected(index == row)
+        self.btn_remove_batch.setEnabled(not self.running and row >= 0)
 
     def _refresh_batch_table(self) -> None:
-        status_labels = {
-            "partial": ("部分完成", "#b26a00"),
-            "blocked": ("受阻", "#b26a00"),
-            "failed": ("失败", "#b00020"),
-            "pending": ("等待中", "#8a91a3"),
-            "running": ("分析中", "#2f5fd0"),
-            "done": ("完成", "#1f8a4c"),
-            "error": ("失败", "#b00020"),
-            "cancel": ("已取消", "#8a91a3"),
-        }
-        self.batch_table.setRowCount(len(self.batch_queue))
+        selected = self.batch_list.currentRow()
+        while self.batch_list.count() > len(self.batch_queue):
+            self.batch_list.takeItem(self.batch_list.count() - 1)
         for row, entry in enumerate(self.batch_queue):
-            path = entry["path"]
-            file_item = QTableWidgetItem(path.name)
-            file_item.setToolTip(str(path))
-            self.batch_table.setItem(row, 0, file_item)
-            text, color = status_labels.get(
-                entry.get("status", "pending"), ("等待中", "#8a91a3")
-            )
-            status_item = QTableWidgetItem(text)
-            status_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            status_item.setForeground(QColor(color))
-            self.batch_table.setItem(row, 1, status_item)
-            result = entry.get("result") or ""
-            result_item = QTableWidgetItem(
-                Path(result).parent.name if result else ""
-            )
-            result_item.setToolTip(result)
-            self.batch_table.setItem(row, 2, result_item)
+            item = self.batch_list.item(row)
+            if item is None:
+                item = QListWidgetItem()
+                self.batch_list.addItem(item)
+                card = QueueSongCard(entry)
+                card.clicked.connect(lambda card=card: self._select_queue_card(card))
+                card.doubleClicked.connect(lambda card=card: self._open_queue_card(card))
+                card.openRequested.connect(self.open_result_viewer)
+                self.batch_list.setItemWidget(item, card)
+            else:
+                card = self.batch_list.itemWidget(item)
+                if not isinstance(card, QueueSongCard):
+                    card = QueueSongCard(entry)
+                    self.batch_list.setItemWidget(item, card)
+            card.update_entry(entry)
+            card.set_selected(row == selected)
+            item.setSizeHint(card.sizeHint().expandedTo(QSize(0, 66)))
+        if self.batch_queue and selected < 0:
+            self.batch_list.setCurrentRow(0)
+        self._queue_selection_changed(self.batch_list.currentRow())
 
-    def _open_batch_row(self, row: int, column: int) -> None:
+    def _queue_card_row(self, card: QueueSongCard) -> int:
+        for row in range(self.batch_list.count()):
+            if self.batch_list.itemWidget(self.batch_list.item(row)) is card:
+                return row
+        return -1
+
+    def _select_queue_card(self, card: QueueSongCard) -> None:
+        row = self._queue_card_row(card)
+        if row >= 0:
+            self.batch_list.setCurrentRow(row)
+
+    def _open_queue_card(self, card: QueueSongCard) -> None:
+        self._open_batch_row(self._queue_card_row(card))
+
+    def _open_batch_row(self, row: int, column: int = 0) -> None:
         if 0 <= row < len(self.batch_queue):
             result = self.batch_queue[row].get("result")
             if result and Path(result).exists():
@@ -721,10 +875,14 @@ class MainWindow(QMainWindow):
     def remove_selected_batch(self) -> None:
         if self.running:
             return
-        row = self.batch_table.currentRow()
+        row = self.batch_list.currentRow()
         if row < 0 or row >= len(self.batch_queue):
             return
         removed = self.batch_queue.pop(row)
+        card = self.batch_list.itemWidget(self.batch_list.item(row))
+        self.batch_list.takeItem(row)
+        if card is not None:
+            card.deleteLater()
         self._log("INFO", f"已从队列移除：{removed['path'].name}")
         self._update_queue_ui()
 
@@ -789,9 +947,11 @@ class MainWindow(QMainWindow):
         for entry in self.batch_queue:
             entry["status"] = "pending"
             entry["result"] = ""
+            entry["progress"] = 0
         self.result_path = None
         self.report_path = None
         self.workdir = None
+        self._update_log_path_button()
         self._clear_log_entries()
         self._log("INFO", "=" * 48)
         self._log(
@@ -829,9 +989,11 @@ class MainWindow(QMainWindow):
         if entry:
             entry["status"] = "running"
             entry["result"] = ""
+            entry["progress"] = 0
         self.result_path = None
         self.report_path = None
         self.workdir = None
+        self._update_log_path_button()
         self._result_partial = False
         self._target_progress = {}
         self._reset_stages()
@@ -989,6 +1151,10 @@ class MainWindow(QMainWindow):
         self.stage_progress[stage_id] = max(0.0, min(1.0, weight))
         total = sum(self.stage_progress.values()) / len(self.stage_progress)
         self.overall.setValue(int(total * 100))
+        entry = self._entry_for(self._current_file)
+        if entry:
+            entry["progress"] = int(total * 100)
+            self._refresh_batch_table()
 
     def _on_stdout(self) -> None:
         data = bytes(self.process.readAllStandardOutput()).decode("utf-8", "replace")
@@ -1039,6 +1205,7 @@ class MainWindow(QMainWindow):
             self.workdir = Path(event.get("workdir", ""))
             self.out_label.setText(f"输出：{self.workdir}")
             self.btn_open_out.setEnabled(True)
+            self._update_log_path_button()
         elif kind == "result":
             self.result_path = Path(event.get("path", ""))
             summary = event.get("summary") or {}
@@ -1093,6 +1260,8 @@ class MainWindow(QMainWindow):
             else:
                 entry["status"] = ("partial" if partial else "done") if success else "error"
             entry["result"] = str(self.result_path) if success else ""
+            if success:
+                entry["progress"] = 100
         self._refresh_batch_table()
         if self.results_window is not None and self.results_window.isVisible():
             self.results_window.refresh()
@@ -1128,54 +1297,22 @@ class MainWindow(QMainWindow):
         self.elapsed_label.setText(f"耗时 {elapsed // 60:02d}:{elapsed % 60:02d}")
 
     def _log(self, level: str, message: str, timestamp: str | None = None) -> None:
-        level = (level or "INFO").upper()
         stamp = timestamp or time.strftime("%H:%M:%S")
-        entry = {"time": stamp, "level": level, "message": message}
-        self.log_entries.append(entry)
-        if self._level_allowed(level):
-            self._append_log_html(entry)
-
-    def _level_allowed(self, level: str) -> bool:
-        mode = self.log_filter.currentData() if hasattr(self, "log_filter") else "all"
-        if mode == "warn":
-            return level in ("WARN", "ERROR")
-        if mode == "error":
-            return level == "ERROR"
-        return True
-
-    def _append_log_html(self, entry: dict) -> None:
-        bar = self.log_view.verticalScrollBar()
-        at_bottom = bar.value() >= bar.maximum() - 4
-        color = LOG_COLORS.get(entry["level"], LOG_COLORS["INFO"])
-        message = html.escape(entry["message"]).replace("\n", "<br>")
-        self.log_view.append(
-            f"<span style='color:#6f7b8f;'>{entry['time']}</span> "
-            f"<span style='color:{color};font-weight:600;'>{entry['level']}</span> "
-            f"<span style='color:{color};'>{message}</span>"
+        self.log_entries.append(
+            {"time": stamp, "level": (level or "INFO").upper(), "message": message}
         )
-        if at_bottom:
-            bar.setValue(bar.maximum())
-
-    def _rerender_logs(self, *args) -> None:
-        self.log_view.clear()
-        for entry in self.log_entries:
-            if self._level_allowed(entry["level"]):
-                self._append_log_html(entry)
-
-    def clear_logs(self) -> None:
-        self.log_entries = []
-        self.log_view.clear()
 
     def _clear_log_entries(self) -> None:
         self.log_entries = []
-        self.log_view.clear()
 
-    def open_log_file(self) -> None:
+    def _update_log_path_button(self) -> None:
         path = self.workdir / "run.log" if self.workdir else None
-        if path and path.exists():
-            self._open_path(path)
-        else:
-            self._log("WARN", "日志文件尚未生成")
+        self.btn_copy_log.setEnabled(bool(path and path.is_file()))
+
+    def copy_log_path(self) -> None:
+        path = self.workdir / "run.log" if self.workdir else None
+        if path and path.is_file():
+            QApplication.clipboard().setText(str(path))
 
     def open_output(self) -> None:
         path = self.workdir or Path(self.cfg["pipeline"].get("output_dir", ""))
@@ -1290,4 +1427,5 @@ class MainWindow(QMainWindow):
                 if isinstance(dialog, VersionInfoDialog):
                     dialog._cancel_check()
                 dialog.close()
+        self._save_splitter_state()
         event.accept()

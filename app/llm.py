@@ -27,14 +27,14 @@ def _post(url: str, key: str, body: dict, timeout: int) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
-def chat(
+def chat_with_metadata(
     llm_cfg: dict,
     system_prompt: str,
     user_prompt: str,
     emitter=None,
     stage: str | None = None,
-) -> tuple[str, str]:
-    """返回 (正文, 思考过程)。思考过程可能为空。"""
+) -> tuple[str, str, str | None]:
+    """返回正文、思考过程和完成原因。"""
     key = (llm_cfg.get("api_key") or "").strip()
     if not key:
         raise LLMError("未配置 LLM API Key，请在设置中填写")
@@ -43,7 +43,7 @@ def chat(
     model = llm_cfg.get("model") or "deepseek-flash"
     timeout = int(llm_cfg.get("timeout") or 300)
     temperature = float(llm_cfg.get("temperature", 0.4))
-    max_tokens = int(llm_cfg.get("max_tokens") or 8192)
+    max_tokens = int(llm_cfg.get("max_tokens") or 50000)
 
     body = {
         "model": model,
@@ -72,7 +72,8 @@ def chat(
     for attempt in range(4):
         try:
             response = _post(url, key, body, timeout)
-            message = response["choices"][0]["message"]
+            choice = response["choices"][0]
+            message = choice["message"]
             content = (message.get("content") or "").strip()
             reasoning = (
                 message.get("reasoning_content")
@@ -81,7 +82,7 @@ def chat(
             ).strip()
             if not content:
                 raise LLMError("LLM 返回空内容")
-            return content, reasoning
+            return content, reasoning, choice.get("finish_reason")
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:800].decode("utf-8", "replace")
             last_error = LLMError(f"LLM HTTP {exc.code}: {detail}")
@@ -129,6 +130,19 @@ def chat(
     raise last_error or LLMError("LLM 请求失败")
 
 
+def chat(
+    llm_cfg: dict,
+    system_prompt: str,
+    user_prompt: str,
+    emitter=None,
+    stage: str | None = None,
+) -> tuple[str, str]:
+    content, reasoning, _ = chat_with_metadata(
+        llm_cfg, system_prompt, user_prompt, emitter=emitter, stage=stage
+    )
+    return content, reasoning
+
+
 def extract_json(text: str) -> dict:
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -136,7 +150,9 @@ def extract_json(text: str) -> dict:
         if cleaned.lower().startswith("json"):
             cleaned = cleaned[4:]
     start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError(f"未找到 JSON 对象: {text[:200]}")
-    return json.loads(cleaned[start : end + 1])
+    if start < 0:
+        raise ValueError("未找到 JSON 对象")
+    value, _ = json.JSONDecoder().raw_decode(cleaned[start:])
+    if not isinstance(value, dict):
+        raise ValueError("LLM 返回的 JSON 顶层必须是对象")
+    return value

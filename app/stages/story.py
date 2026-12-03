@@ -76,16 +76,44 @@ def _render_report(title: str, data: dict) -> str:
                 lines.append(f"- 「{item.get('line', '')}」：{item.get('why', '')}")
         lines.append("")
 
-    lines += [
-        "## 置信度",
-        str(data.get("confidence", "unknown")),
-        "",
-    ]
-    limitations = data.get("limitations") or []
-    if limitations:
-        lines += ["## 局限"] + [f"- {item}" for item in limitations] + [""]
-    lines += ["## 声明", data.get("disclaimer", ""), ""]
     return "\n".join(lines)
+
+
+def _request_story_json(ctx: Context, llm_cfg: dict, user_prompt: str) -> tuple[dict, str]:
+    emitter = ctx.emitter
+    content, reasoning, finish_reason = llm.chat_with_metadata(
+        llm_cfg, prompts.STORY_SYSTEM, user_prompt, emitter=emitter, stage=STAGE_ID
+    )
+    response_path = Path(ctx.dir(STAGE_ID) / "llm_response.txt")
+    response_path.write_text(content, encoding="utf-8")
+    if finish_reason == "length":
+        raise ValueError("故事分析输出达到 token 上限并被截断；原始响应已保存")
+    try:
+        return llm.extract_json(content), reasoning
+    except ValueError as first_error:
+        emitter.log("WARN", "故事分析 JSON 格式无效，尝试一次仅修复格式", stage=STAGE_ID)
+        repair_prompt = (
+            "请只修复下面内容的 JSON 语法，使其成为一个合法 JSON 对象。"
+            "不得新增、删除或改写任何分析内容；不能确认如何修复时原样输出。"
+            "只输出 JSON 对象。\n\n待修复内容：\n" + content
+        )
+        repaired, repair_reasoning, repair_finish = llm.chat_with_metadata(
+            llm_cfg,
+            "你是 JSON 格式修复器，只修复语法，不增添事实或内容。",
+            repair_prompt,
+            emitter=emitter,
+            stage=STAGE_ID,
+        )
+        with response_path.open("a", encoding="utf-8") as stream:
+            stream.write("\n\n--- 格式修复响应 ---\n")
+            stream.write(repaired)
+        if repair_finish == "length":
+            raise ValueError("故事分析格式修复输出被截断；原始响应已保存") from first_error
+        try:
+            parsed = llm.extract_json(repaired)
+        except ValueError as repair_error:
+            raise ValueError("故事分析 JSON 格式修复失败；原始响应已保存") from repair_error
+        return parsed, "\n".join(item for item in (reasoning, repair_reasoning) if item)
 
 
 def run(ctx: Context) -> dict:
@@ -100,7 +128,7 @@ def run(ctx: Context) -> dict:
     title = ctx.input_path.stem
     features = prompts.build_features_block(
         ctx.data.get("rhythm"), ctx.data.get("harmony"), ctx.data.get("melody"),
-        structure=ctx.data.get("structure"), instruments=ctx.data.get("instruments"),
+        structure=ctx.data.get("structure"),
     )
     emitter.stage(STAGE_ID, "running", 0.15, "构建叙事分析提示词")
     user_prompt = prompts.story_prompt(
@@ -111,13 +139,7 @@ def run(ctx: Context) -> dict:
         ctx.data.get("asr"),
     )
     emitter.stage(STAGE_ID, "running", 0.35, "调用大模型（思考模式）")
-    content, reasoning = llm.chat(
-        llm_cfg,
-        prompts.STORY_SYSTEM,
-        user_prompt,
-        emitter=emitter,
-        stage=STAGE_ID,
-    )
+    data, reasoning = _request_story_json(ctx, llm_cfg, user_prompt)
     if reasoning:
         Path(ctx.dir(STAGE_ID) / "story_reasoning.txt").write_text(
             reasoning, encoding="utf-8"
@@ -126,12 +148,13 @@ def run(ctx: Context) -> dict:
             "INFO", f"故事思考过程已保存（{len(reasoning)} 字）", stage=STAGE_ID
         )
 
-    data = llm.extract_json(content)
+    for field in ("confidence", "limitations", "disclaimer"):
+        data.pop(field, None)
     data["_model"] = llm_cfg.get("model")
     data["_thinking"] = bool(llm_cfg.get("thinking"))
     ctx.save_json(STAGE_ID, data)
     report = _render_report(title, data)
     Path(ctx.dir(STAGE_ID) / "report.md").write_text(report, encoding="utf-8")
     emitter.log("INFO", "已生成 report.md", stage=STAGE_ID)
-    emitter.stage(STAGE_ID, "done", 1.0, str(data.get("confidence", "unknown")))
+    emitter.stage(STAGE_ID, "done", 1.0, "故事分析完成")
     return data

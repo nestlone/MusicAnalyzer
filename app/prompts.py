@@ -53,9 +53,9 @@ STORY_SYSTEM = """你是一位兼具乐评人、叙事分析师和歌词研究�
 
 核心要求：
 1. 只依据用户提供的歌词与音频特征。禁止编造歌手生平、创作时间、真实事件、奖项、销量、采访、乐评或任何外部事实。
-2. 把“文本直接证据”“合理推断”“无法判断”分开。所有推断都要引用具体歌词行；没有依据就写进 limitations。
+2. 区分“文本直接证据”和“合理推断”。所有推断都要引用具体歌词行；不输出缺乏依据的结论。
 3. 不要整段复述歌词。重点解释叙事、意象、人物关系、视角、情绪推进，以及音乐特征与歌词之间的关系。
-4. 如果歌词缺失、过短或识别质量差，必须降低 confidence，并明确说明不能进行深入叙事分析。
+4. 如果歌词缺失、过短或识别质量差，只分析现有证据支持的内容，不强行补全故事，不另设置信度、局限或声明章节。
 5. 全部使用简体中文；人名、地名、品牌名等专有名词保留原文。
 6. 先在心里完成推理，最终只输出一个合法 JSON 对象，不要 Markdown 代码块，不要输出 JSON 之外的任何文字。
 """
@@ -97,10 +97,7 @@ __LYRICS__
   "music_lyrics_relationship": "节奏、调式、和弦、旋律如何配合歌词表达；没有依据就写不明显",
   "ambiguous_lines": [
     {"line": "歌词原文", "why": "为什么有歧义，可能有哪些解读"}
-  ],
-  "confidence": "high|medium|low",
-  "limitations": ["本次分析无法确定的内容"],
-  "disclaimer": "以上为基于歌词文本与音频特征的解读，不代表作者真实经历。"
+  ]
 }
 """
 
@@ -143,7 +140,7 @@ RHYTHM_STEM_KEYS = (
 
 def build_features_block(
     rhythm: dict | None, harmony: dict | None, melody: dict | None,
-    structure: dict | None = None, instruments: dict | None = None,
+    structure: dict | None = None,
 ) -> str:
     """只把标量摘要给 LLM，避免把节拍/音高数组塞进提示词。"""
     compact: dict = {}
@@ -204,24 +201,6 @@ def build_features_block(
                 ],
                 "note": "结构标签为模型估计，不是歌词叙事事实。",
             })
-
-    if instruments:
-        compact["instruments"] = {
-            "status": instruments.get("status"),
-            "note": "参考提取不代表该乐器确实存在；参考轨可重叠，不是互斥分轨，也不可与 stems 相加。",
-            "targets": [
-                {"id": str(item.get("id", ""))[:80],
-                 "label": str(item.get("label", ""))[:80],
-                 "status": item.get("status"), "role": item.get("role")}
-                for item in (instruments.get("targets") or [])[:40]
-            ],
-        }
-    if rhythm and rhythm.get("references"):
-        compact["rhythm"]["references"] = {
-            name: {key: stem.get(key) for key in (*RHYTHM_STEM_KEYS, "label", "role") if key in stem}
-            for name, stem in list(rhythm["references"].items())[:40]
-        }
-        compact["rhythm"]["reference_note"] = "参考提取不代表乐器存在；参考轨可重叠，不能视为互斥 stems。"
 
     return json.dumps(compact, ensure_ascii=False, indent=2)
 

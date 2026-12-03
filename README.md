@@ -6,7 +6,6 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 - 分轨（Demucs，可选 RoFormer 人声）
 - Soniox 歌词转写（词级时间戳）
 - 每轨节奏/节拍指标
-- SAM Audio 乐器参考轨阶段（试验接入，默认遍历全部 18 个候选目标）
 - allin1 曲式结构分析与段落定位播放
 - SQLite 历史结果摘要索引与后台刷新
 - 调式、和弦、旋律
@@ -36,9 +35,9 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 
 ```bat
 build_launcher.bat
-git add .
-git commit -m "Release v0.2.1"
-git tag v0.2.1
+git add <发布文件>
+git commit -m "Release v0.3.2"
+git tag v0.3.2
 git push origin main --tags
 ```
 
@@ -93,12 +92,10 @@ pip install -r requirements-optional.txt
 
 ## v0.3.0 新模型阶段与验证范围
 
-- **乐器参考轨**：默认逐个尝试全部 18 个固定候选目标，不通过识别器筛选，不要求逐乐器选择。各目标独立从原曲提取；参考轨可能重叠、串音或产生伪影，不能作为乐器存在的证据，也不能相加重建原曲。SAM Audio 的真实推理及目标质量尚未完成验收。
 - **曲式结构**：使用官方 allin1 `harmonix-all` 与其自有 `htdemucs` 预处理，输出 BPM、节拍、强拍、小节内拍号和原始段落标签；节奏阶段优先采用可用的 allin1 拍点。结果页提供段落时间条、表格及原曲定位播放。
 - **设备**：产品目标是 CPU 与 CUDA 均可使用，GPU 不是必需条件。目前已实测 CPU；本版本尚未完成 GPU 验收，不能据此保证特定 GPU 的兼容性或性能。
-- **安装边界**：现有 `setup.bat` 只安装基础依赖和 Demucs，尚未集成新增模型依赖的一键安装。新增阶段需要在项目 `.venv` 或指定的已有模型 Python 中预先准备依赖；缺包或无模型权限会明确显示“受阻”，整首显示“部分完成”，不会冒充分析成功。可在设置中分别关闭两个新增阶段。
+- **安装边界**：现有 `setup.bat` 只安装基础依赖和 Demucs，allin1 结构分析依赖需在项目 `.venv` 或指定的已有模型 Python 中预先准备；缺少依赖时会显示安全诊断，整首显示“部分完成”，不会冒充分析成功。
 - **allin1 依赖**：已验证 `allin1==1.1.0`、madmom 官方源码 `27f032e8947204902c675e5e341a3faf5dc86dae`（包含其固定模型子模块）与 NATTEN `0.14.6` 的 Windows CPU 构建。madmom 需 Cython 3；NATTEN 需应用 `model_compat/natten-0.14.6-msvc.patch`，通过 Ninja 强制重编译，并保证当前 Torch 要求的 C++ 标准。不能用最新版 NATTEN 直接替代 allin1 所需的旧接口；补丁的 GPU 构建未验收。
-- **SAM 授权**：使用 `facebook/sam-audio-base`，需用户本人申请模型访问并接受许可。复用本地 Hugging Face 登录，不将 token 写入配置或结果；下载镜像不能绕过授权。
 
 已验证环境为 Windows 11、项目已有 Python 3.13.2、Torch 2.15.0 CPU、NumPy 2.5.5，未为验证新建环境或降级 Torch/NumPy：
 
@@ -117,7 +114,7 @@ pip install -r requirements-optional.txt
 
 - 首次打开在后台为输出目录下一层的 `*/result.json` 建立 SQLite 摘要索引，先显示已有索引，再更新新增或变化的结果
 - 刷新只解析新增或文件元数据变化的 JSON；扫描取消或目录访问失败时不会清理尚未检查的旧记录
-- 显示歌曲、完成时间、时长、调式、BPM、歌词行数、故事/结构状态、参考轨数量及诊断；旧结果没有结构数据时显示“未分析”
+- 显示歌曲、完成时间、时长、调式、BPM、歌词行数、故事/结构状态、历史参考轨数量及诊断；旧结果没有结构数据时显示“未分析”
 - 按歌曲名搜索直接查询索引，支持中文、不区分大小写的子串匹配；`%`、`_` 按字面字符处理
 - 损坏或无法读取的结果会显示“读取失败”，悬停查看诊断，不影响其他结果
 - “重建索引”需确认，只重建摘要数据库，不修改 JSON 或音频；损坏的数据库会保留 `.corrupt-*` 备份
@@ -160,10 +157,7 @@ pip install -r requirements-optional.txt
 |---|---|
 | 预处理 | ffmpeg 统一为 44.1kHz 双声道 WAV |
 | 分轨 | Demucs `htdemucs_ft` 四轨；可选 RoFormer 人声；可追加 `htdemucs_6s` 钢琴/吉他轨 |
-| 乐器参考轨 | SAM Audio 固定候选目标独立提取；试验接入，需依赖与模型授权 |
-| 歌词转写 | 人声上传 Soniox，词级时间戳，自动合并成句 |
-| 曲式结构 | allin1 `harmonix-all` 的 BPM、节拍、强拍、小节内拍号与段落标签 |
-| 节奏/节拍 | 优先使用可用的 allin1 拍点；分析基础轨与成功参考轨的 onset、BPM、同步率、离拍比例和响度 |
+| 节奏/节拍 | 优先使用可用的 allin1 拍点；分析分轨结果的 onset、BPM、同步率、离拍比例和响度 |
 | 调式/和弦 | Krumhansl 调式 + chroma 模板和弦；若装了 Chordino 则优先 |
 | 旋律 | vocals 轨 pyin 音高统计与轮廓 |
 | 情感 | 音频启发式 + 歌词 LLM + 可选 wav2vec2 人声情感 |
@@ -231,4 +225,4 @@ GUI 运行时同样会自动选择 HuggingFace 源（Demucs 权重、可选情�
 - **缺少 demucs**：`pip install demucs`；或在设置中勾选“分轨失败时使用原曲继续”。
 - **LLM 400/422 错误**：DeepSeek 官方接口的 `thinking` 必须是对象 `{"type":"enabled"}`，程序已按此发送；如果换用其他 OpenAI 兼容端点，可在设置里把“思考参数名”改为 `enable_thinking` 或 `reasoning_effort`。接口不接受 `response_format` 时程序会自动重试并改为从文本提取 JSON。
 - **故事分析只显示 error**：先看 `run.log` 里的 `LLM HTTP ...`；API Key、模型名、余额或接口参数问题都会记录在这里。
-- **歌词为空**：Soniox Key 未配置、音频无人声或纯器乐，都会导致空歌词；故事分析会自动降低置信度。
+- **歌词为空**：Soniox Key 未配置、音频无人声或纯器乐，都会导致空歌词；故事分析只会呈现现有歌词与音频特征支持的内容。

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.styles import APP_QSS
+from app.stages.story import _render_report
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -59,7 +62,7 @@ STEM_ORDER = ["vocals", "drums", "bass", "other", "piano", "guitar", "instrument
 STAGE_LABELS = {
     "prepare": "预处理",
     "separate": "分轨",
-    "instruments": "乐器参考轨",
+    "instruments": "乐器参考轨（历史结果）",
     "asr": "歌词转写",
     "structure": "曲式结构",
     "rhythm": "节奏/节拍",
@@ -83,6 +86,14 @@ def _fmt(value, digits=3) -> str:
     if isinstance(value, float):
         return f"{value:.{digits}f}"
     return str(value)
+
+
+def _strip_story_meta_sections(markdown: str) -> str:
+    return re.sub(
+        r"(?ims)^##\s*(?:置信度|局限|声明)\s*\n.*?(?=^##\s|\Z)",
+        "",
+        markdown,
+    ).strip()
 
 
 class WaveformWidget(QWidget):
@@ -167,28 +178,275 @@ class WaveformWidget(QWidget):
         self.seekRequested.emit(max(0.0, min(1.0, ratio)))
 
 
-class StructureTimeline(QWidget):
+STRUCTURE_LABELS_ZH = {
+    "intro": "前奏",
+    "verse": "主歌",
+    "pre-chorus": "预副歌",
+    "pre chorus": "预副歌",
+    "chorus": "副歌",
+    "bridge": "桥段",
+    "instrumental": "间奏",
+    "interlude": "间奏",
+    "outro": "尾奏",
+    "ending": "尾奏",
+    "silence": "静音",
+}
+
+
+def _structure_label_key(label) -> str:
+    return re.sub(r"[_\s]+", " ", str(label or "").strip().lower()).replace(" - ", "-")
+
+
+def _structure_label_zh(label) -> str:
+    raw = str(label or "").strip()
+    key = _structure_label_key(raw)
+    return STRUCTURE_LABELS_ZH.get(key, raw)
+
+
+def _merged_structure_segments(segments, tolerance: float = 0.1) -> list[dict]:
+    ordered = []
+    for segment in segments or []:
+        try:
+            start, end = float(segment["start"]), float(segment["end"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+            continue
+        raw_label = str(segment.get("label", "")).strip()
+        display_label = _structure_label_zh(raw_label)
+        ordered.append((start, end, display_label.casefold(), display_label))
+    ordered.sort(key=lambda item: item[0])
+
+    merged = []
+    for start, end, label_key, label in ordered:
+        if merged and merged[-1]["_key"] == label_key and abs(start - merged[-1]["end"]) <= tolerance:
+            merged[-1]["end"] = max(merged[-1]["end"], end)
+        else:
+            merged.append({"start": start, "end": end, "label": label, "_key": label_key})
+    for segment in merged:
+        segment.pop("_key")
+    return merged
+
+
+def _parse_time_value(value):
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) and value >= 0 else None
+    match = re.fullmatch(r"\s*(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)\s*", str(value or ""))
+    if not match:
+        return None
+    hours, minutes, seconds = match.groups()
+    minutes = int(minutes)
+    seconds = float(seconds)
+    if minutes >= 60 or seconds >= 60:
+        return None
+    return (int(hours or 0) * 3600) + minutes * 60 + seconds
+
+
+def _parse_time_range(value):
+    if isinstance(value, (int, float)):
+        point = _parse_time_value(value)
+        return (point, point) if point is not None else None
+    parts = re.split(r"\s*(?:-|–|—|~|至)\s*", str(value or ""), maxsplit=1)
+    if len(parts) == 1:
+        point = _parse_time_value(parts[0])
+        return (point, point) if point is not None else None
+    start, end = (_parse_time_value(part) for part in parts)
+    if start is None or end is None or end < start:
+        return None
+    return start, end
+
+
+def _load_energy_envelope(path: str | Path | None, window_seconds: float = 0.25) -> list[tuple[float, float]]:
+    if not path:
+        return []
+    try:
+        import soundfile as sf
+
+        points = []
+        with sf.SoundFile(str(path)) as audio:
+            rate = audio.samplerate
+            if rate <= 0:
+                return []
+            frames = max(1, int(rate * window_seconds))
+            index = 0
+            while True:
+                samples = audio.read(frames, dtype="float32", always_2d=True)
+                if not len(samples):
+                    break
+                mono = samples.mean(axis=1)
+                rms = float(np.sqrt(np.mean(np.square(mono), dtype=np.float64)))
+                points.append(((index + len(samples) / 2) / rate, rms))
+                index += len(samples)
+        peak = float(np.percentile([value for _, value in points], 95)) if points else 0.0
+        if peak > 0:
+            return [(time, min(1.0, value / peak)) for time, value in points]
+        return [(time, 0.0) for time, _ in points]
+    except (OSError, RuntimeError, ValueError):
+        return []
+
+
+def _draw_smooth_line(painter: QPainter, points: list[tuple[int, int]]) -> None:
+    if len(points) < 2:
+        if points:
+            painter.drawPoint(*points[0])
+        return
+    path = QPainterPath()
+    path.moveTo(*points[0])
+    for index in range(1, len(points) - 1):
+        mid_x = (points[index][0] + points[index + 1][0]) / 2
+        mid_y = (points[index][1] + points[index + 1][1]) / 2
+        path.quadTo(*points[index], mid_x, mid_y)
+    path.lineTo(*points[-1])
+    painter.drawPath(path)
+
+
+class SongTimeline(QWidget):
     seekRequested = Signal(float)
 
-    def __init__(self, segments, duration):
+    def __init__(self, segments, emotional_arc, narrative_arc, duration, energy_envelope=None):
         super().__init__()
         self.segments = segments
-        self.duration = max(float(duration or 0), max((float(s.get("end", 0)) for s in segments), default=0))
-        self.setMinimumHeight(72)
-        self.setToolTip("点击时间条，从原曲对应秒数播放")
+        self.energy_envelope = energy_envelope or []
+        self.emotional_arc = [
+            point for point in (emotional_arc or [])
+            if isinstance(point, dict) and _parse_time_range(point.get("time")) is not None
+        ]
+        self.narrative_arc = [
+            item for item in (narrative_arc or [])
+            if isinstance(item, dict) and _parse_time_range(item.get("time")) is not None
+        ]
+        ends = [float(item.get("end", 0)) for item in segments]
+        ends.extend(_parse_time_range(item.get("time"))[1] for item in self.emotional_arc)
+        ends.extend(_parse_time_range(item.get("time"))[1] for item in self.narrative_arc)
+        self.duration = max(float(duration or 0), max(ends, default=0))
+        self.setMinimumHeight(352)
+        self.setMouseTracking(True)
+        self.setToolTip("点击图谱，从原曲对应时间播放；情绪为模型估计，音量为原曲短时 RMS")
+
+    def _plot(self):
+        left, right = 86, max(87, self.width() - 86)
+        return left, right, right - left
+
+    def _time_x(self, seconds, left, width):
+        return int(left + max(0, min(self.duration or 1, seconds)) / (self.duration or 1) * width)
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        for i, segment in enumerate(self.segments):
-            start = float(segment.get("start", 0)) / (self.duration or 1)
-            end = float(segment.get("end", 0)) / (self.duration or 1)
-            x, width = int(start * self.width()), max(1, int((end - start) * self.width()))
-            painter.fillRect(x, 8, width, 45, QColor.fromHsv((i * 53) % 360, 80, 235))
-            painter.drawText(x + 3, 34, str(segment.get("label", "")))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        left, right, width = self._plot()
+        duration = self.duration or 1
+        section_y, section_h = 30, 38
+        emotion_top, emotion_h = 92, 48
+        energy_top, energy_h = 166, 48
+        story_top, story_h = 236, 86
+
+        painter.setPen(QColor("#536078"))
+        painter.drawText(8, 54, "曲式段落")
+        painter.drawText(8, 120, "情绪")
+        painter.drawText(8, 191, "音量")
+        painter.drawText(8, 247, "故事节点")
+        painter.setPen(QColor("#d8deea"))
+        for fraction in (0, 0.5, 1):
+            y = int(emotion_top + emotion_h * fraction)
+            painter.drawLine(left, y, right, y)
+            painter.setPen(QColor("#768198"))
+            painter.drawText(48, y + 4, f"{1 - fraction:.1f}")
+            painter.setPen(QColor("#d8deea"))
+            energy_y = int(energy_top + energy_h * fraction)
+            painter.drawLine(left, energy_y, right, energy_y)
+        painter.drawLine(left, section_y + section_h + 8, right, section_y + section_h + 8)
+        painter.drawLine(left, story_top + story_h + 4, right, story_top + story_h + 8)
+
+        for index, segment in enumerate(self.segments):
+            x1 = self._time_x(float(segment["start"]), left, width)
+            x2 = self._time_x(float(segment["end"]), left, width)
+            color = QColor.fromHsv((index * 53 + 205) % 360, 105, 225)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawRoundedRect(x1, section_y, max(2, x2 - x1), section_h, 4, 4)
+            if x2 - x1 >= 32:
+                painter.setPen(QColor("#172033"))
+                painter.drawText(x1 + 4, section_y + 25, str(segment.get("label", "")))
+
+        painter.setPen(QColor("#64748b"))
+        painter.drawText(left, 84, "Valence")
+        painter.setPen(QColor("#e28b32"))
+        painter.drawText(left + 72, 84, "Arousal")
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for key, color in (("valence", QColor("#5277e8")), ("arousal", QColor("#e28b32"))):
+            points = []
+            for item in self.emotional_arc:
+                value = item.get(key)
+                parsed = _parse_time_range(item.get("time"))
+                if not isinstance(value, (int, float)) or not math.isfinite(value) or parsed is None:
+                    continue
+                x = self._time_x(sum(parsed) / 2, left, width)
+                y = int(emotion_top + (1 - max(0, min(1, float(value)))) * emotion_h)
+                points.append((x, y))
+            painter.setPen(QPen(color, 2))
+            _draw_smooth_line(painter, points)
+            painter.setBrush(color)
+            for x, y in points:
+                painter.drawEllipse(x - 3, y - 3, 6, 6)
+
+        painter.setPen(QColor("#64748b"))
+        painter.drawText(left, 158, "短时 RMS（相对强度）")
+        energy_points = [
+            (self._time_x(time, left, width), int(energy_top + (1 - value) * energy_h))
+            for time, value in self.energy_envelope
+        ]
+        painter.setPen(QPen(QColor("#36a68a"), 2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        _draw_smooth_line(painter, energy_points)
+        occupied = []
+        for item in sorted(self.narrative_arc, key=lambda entry: _parse_time_range(entry.get("time"))[0]):
+            start, end = _parse_time_range(item.get("time"))
+            level = next((i for i, last_end in enumerate(occupied) if start >= last_end), len(occupied))
+            if level == len(occupied):
+                occupied.append(end)
+            else:
+                occupied[level] = end
+            y = story_top + min(level, 3) * 19
+            x1, x2 = self._time_x(start, left, width), self._time_x(end, left, width)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#8aa5d8"))
+            painter.drawRoundedRect(x1 + 2, y, max(3, x2 - x1 - 4), 15, 4, 4)
+            text = str(item.get("section") or item.get("content") or "故事段落")
+            if x2 - x1 >= 48:
+                painter.setPen(QColor("#27364f"))
+                text = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, x2 - x1 - 14)
+                painter.drawText(x1 + 6, y + 11, text)
+
+        painter.setPen(QColor("#596579"))
+        for fraction in (0, 0.25, 0.5, 0.75, 1):
+            x = self._time_x(duration * fraction, left, width)
+            painter.drawLine(x, story_top + story_h + 4, x, story_top + story_h + 8)
+            painter.drawText(x - 18, 348, _fmt_time(duration * fraction))
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.duration:
-            self.seekRequested.emit(max(0., min(1., event.position().x() / max(1, self.width()))) * self.duration)
+            left, _, width = self._plot()
+            ratio = max(0, min(1, (event.position().x() - left) / max(1, width)))
+            self.seekRequested.emit(ratio * self.duration)
+
+    def mouseMoveEvent(self, event):
+        left, _, width = self._plot()
+        seconds = max(0, min(self.duration, (event.position().x() - left) / max(1, width)))
+        if 30 <= event.position().y() <= 68:
+            for segment in self.segments:
+                if segment["start"] <= seconds <= segment["end"]:
+                    self.setToolTip(f"{_structure_label_zh(segment.get('label'))} · {_fmt_time(segment['start'])}–{_fmt_time(segment['end'])}")
+                    return
+        if 236 <= event.position().y() <= 322:
+            for item in self.narrative_arc:
+                start, end = _parse_time_range(item.get("time"))
+                if start <= seconds <= end:
+                    details = str(item.get("content") or item.get("section") or "故事段落")
+                    evidence = "\n".join(str(line) for line in item.get("evidence") or [])
+                    tooltip = f"{item.get('section', '故事段落')} · {item.get('time', '')}\n{details}"
+                    self.setToolTip(tooltip + (f"\n依据：{evidence}" if evidence else ""))
+                    return
+        self.setToolTip(f"{_fmt_time(seconds)} · 点击定位播放；情绪曲线为模型估计")
 
 
 class StemRow(QFrame):
@@ -311,6 +569,12 @@ class ResultWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, 1)
+        self.disclaimer_label = QLabel(
+            "以上为基于歌词文本与音频特征的解读，不代表作者真实经历。"
+        )
+        self.disclaimer_label.setObjectName("Hint")
+        self.disclaimer_label.setWordWrap(True)
+        layout.addWidget(self.disclaimer_label)
 
         self.overview_tab = QWidget()
         self.player_tab = QWidget()
@@ -475,7 +739,6 @@ class ResultWindow(QMainWindow):
         harmony = self.result.get("harmony") or {}
         rhythm = self.result.get("rhythm") or {}
         lyrics = self.result.get("lyrics") or {}
-        story = self.result.get("story") or {}
         emotion = (self.result.get("emotion") or {}).get("fused") or {}
         key = harmony.get("key") or {}
 
@@ -491,7 +754,6 @@ class ResultWindow(QMainWindow):
             ("情绪 valence", _fmt(emotion.get("valence"))),
             ("情绪 arousal", _fmt(emotion.get("arousal"))),
             ("情绪标签", "、".join(emotion.get("tags") or []) or "—"),
-            ("故事置信度", story.get("confidence") or "—"),
         ]
         for row, (label, value) in enumerate(rows):
             key_label = QLabel(label)
@@ -745,25 +1007,29 @@ class ResultWindow(QMainWindow):
         layout = QVBoxLayout(self.structure_tab)
         structure = self.result.get("structure") or (self.result.get("stages") or {}).get("structure") or {}
         self.segments = structure.get("segments") or []
+        self.display_segments = _merged_structure_segments(self.segments)
         summary = QLabel(f"状态：{structure.get('status', '未运行')}　BPM：{_fmt(structure.get('bpm'), 1)}　"
                          f"拍点：{len(structure.get('beats') or [])}　强拍：{len(structure.get('downbeats') or [])}　"
                          f"拍位：{len(structure.get('beat_positions') or [])}\n"
                          f"{structure.get('reason') or structure.get('error') or ''}")
         summary.setWordWrap(True)
         layout.addWidget(summary)
-        self.structure_timeline = StructureTimeline(self.segments, self.result.get("duration"))
+        stages = self.result.get("stages") or {}
+        story = self.result.get("story") or stages.get("story") or {}
+        energy = _load_energy_envelope((self._prepare() or {}).get("mix_path"))
+        self.structure_timeline = SongTimeline(
+            self.display_segments,
+            story.get("emotional_arc"),
+            story.get("narrative_arc"),
+            self.result.get("duration") or structure.get("duration"),
+            energy,
+        )
         self.structure_timeline.seekRequested.connect(self._play_structure_seconds)
         layout.addWidget(self.structure_timeline)
-        self.segments_table = QTableWidget(len(self.segments), 3)
-        self.segments_table.setHorizontalHeaderLabels(["开始", "结束", "片段"])
-        self.segments_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.segments_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        for row, segment in enumerate(self.segments):
-            for col, value in enumerate((_fmt_time(segment.get("start")), _fmt_time(segment.get("end")), str(segment.get("label", "")))):
-                self.segments_table.setItem(row, col, QTableWidgetItem(value))
-        self.segments_table.cellClicked.connect(lambda row, col: self._play_structure_seconds(float(self.segments[row].get("start") or 0)))
-        layout.addWidget(self.segments_table)
-        layout.addWidget(QLabel("点击片段或时间条，在原曲中定位播放。" if self._mix_id else "原曲不可用，无法定位播放。"))
+        layout.addWidget(QLabel("情绪曲线为模型估计；短时 RMS 表示原曲音量强弱，不等同于情绪。悬停故事节点查看内容，点击图谱定位播放。"))
+        if not self.display_segments:
+            layout.addWidget(QLabel("暂无曲式分段结果；图谱仍显示可用的情绪、音量与故事信息。"))
+        layout.addWidget(QLabel("点击图谱，在原曲中定位播放。" if self._mix_id else "原曲不可用，无法定位播放。"))
 
     def _play_structure_seconds(self, seconds: float) -> None:
         if self._mix_id:
@@ -939,18 +1205,25 @@ class ResultWindow(QMainWindow):
         layout.addWidget(table, 1)
 
     def _populate_story(self) -> None:
-        story = self.result.get("story") or {}
+        stages = self.result.get("stages") or {}
+        story = self.result.get("story") or stages.get("story") or {}
         report_path = self.workdir / "story" / "report.md"
-        if report_path.exists():
-            self.story_view.setMarkdown(report_path.read_text(encoding="utf-8"))
+        if story.get("error") or story.get("status") in {"error", "blocked", "failed"}:
+            self.story_view.setPlainText(f"故事分析失败：\n{story.get('error', '')}")
             return
-        if story.get("error"):
-            self.story_view.setPlainText(f"故事分析失败：\n{story['error']}")
-            return
-        if story.get("skipped"):
+        if story.get("skipped") or story.get("status") == "skipped":
             self.story_view.setPlainText(f"故事分析未运行：{story.get('reason', '')}")
             return
-        self.story_view.setPlainText(json.dumps(story, ensure_ascii=False, indent=2))
+        if report_path.exists():
+            markdown = report_path.read_text(encoding="utf-8")
+            self.story_view.setMarkdown(_strip_story_meta_sections(markdown))
+            return
+        story = {key: value for key, value in story.items()
+                 if key not in {"confidence", "limitations", "disclaimer"}}
+        if story:
+            self.story_view.setMarkdown(_render_report(self.result.get("filename", self.result_path.stem), story))
+            return
+        self.story_view.setPlainText("尚无故事分析内容。")
 
     def _populate_raw(self, data: dict) -> None:
         old = self.raw_tab.layout()

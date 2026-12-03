@@ -56,6 +56,36 @@ QPushButton#Danger {
     color: #b00020;
     border-color: #e7b7bf;
 }
+QListWidget#SongQueueList {
+    background: transparent;
+    border: none;
+    outline: none;
+}
+QListWidget#SongQueueList::item {
+    border: none;
+    padding: 0;
+}
+QFrame#SongQueueCard {
+    background: #ffffff;
+    border: 1px solid #e7eaf1;
+    border-radius: 9px;
+}
+QFrame#SongQueueCard[selected="true"] {
+    background: #f1f5ff;
+    border: 1px solid #9bb3f4;
+}
+QLabel#QueueSongTitle {
+    background: transparent;
+    font-weight: 600;
+}
+QLabel#QueueSongStatus {
+    background: transparent;
+    color: #7a8194;
+    font-size: 11px;
+}
+QPushButton#QueueResultButton {
+    padding: 4px 5px;
+}
 QTableWidget {
     background: #ffffff;
     border: 1px solid #e1e5ef;

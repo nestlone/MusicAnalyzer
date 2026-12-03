@@ -10,15 +10,14 @@ from . import audio, ffmpeg_tools
 from .config import load_config, redacted_config
 from .events import Emitter
 from .cache import cache_ok, file_digest, stage_signature
-from .stages import (asr, emotion, harmony, instruments, melody, prepare, rhythm,
-                     separate, story, structure)
+from .stages import (asr, emotion, harmony, melody, prepare, rhythm, separate,
+                     story, structure)
 from .result_index import ResultIndex
 from .stages.base import Context, atomic_write_json
 
 STAGES = [
     ("prepare", "预处理", prepare.run),
     ("separate", "分轨", separate.run),
-    ("instruments", "乐器参考轨", instruments.run),
     ("asr", "歌词转写", asr.run),
     ("structure", "曲式结构", structure.run),
     ("rhythm", "节奏/节拍", rhythm.run),
@@ -27,8 +26,8 @@ STAGES = [
     ("emotion", "情感", emotion.run),
     ("story", "故事分析", story.run),
 ]
-OPTIONAL = {"asr", "instruments", "structure", "emotion", "story"}
-DISABLED = {"instruments": "enable_instruments", "structure": "enable_structure"}
+OPTIONAL = {"asr", "structure", "emotion", "story"}
+DISABLED = {"structure": "enable_structure"}
 
 
 def _fallback_separate(ctx: Context, error: str) -> dict:
@@ -153,7 +152,6 @@ def run(args) -> int:
         "emotion": ctx.data.get("emotion"),
         "story": ctx.data.get("story"),
         "separate": ctx.data.get("separate"),
-        "instruments": ctx.data.get("instruments"),
         "structure": ctx.data.get("structure"),
         "config": redacted_config(cfg),
     }
@@ -164,14 +162,12 @@ def run(args) -> int:
     except Exception as exc:
         emitter.log("WARN", f"结果已保存，但摘要索引更新失败：{exc}")
 
-    story_data = ctx.data.get("story") or {}
     summary = {
         "duration": duration,
         "key": ((ctx.data.get("harmony") or {}).get("key") or {}).get("key"),
         "scale": ((ctx.data.get("harmony") or {}).get("key") or {}).get("scale"),
         "bpm": ((ctx.data.get("rhythm") or {}).get("global") or {}).get("tempo_bpm"),
         "lyrics_lines": (ctx.data.get("asr") or {}).get("line_count"),
-        "story_confidence": story_data.get("confidence"),
         "report": str(workdir / "story" / "report.md")
         if (workdir / "story" / "report.md").exists()
         else None,

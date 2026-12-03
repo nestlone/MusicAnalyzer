@@ -63,7 +63,9 @@ def summarize(data: dict, path: Path) -> dict:
         story_status = "故事失败"
     elif story.get("skipped"):
         story_status = "无故事"
-    elif story.get("confidence"):
+    elif story.get("status") == "done" or story.get("confidence") or any(
+        story.get(field) for field in ("one_sentence", "story_summary", "themes", "narrative_arc")
+    ):
         story_status = "完成"
     else:
         story_status = "部分完成"

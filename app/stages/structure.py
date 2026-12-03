@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 
-from ..instrument_targets import ALLIN1_SOURCE_REVISION
+from ..model_versions import ALLIN1_SOURCE_REVISION
 from ..model_runtime import run_worker
 from .base import Context
 

@@ -3,10 +3,12 @@ import subprocess
 import sys
 from threading import Event
 
+from types import SimpleNamespace
+
 import pytest
-from PySide6.QtCore import QElapsedTimer, QTimer, Qt
+from PySide6.QtCore import QPoint, QElapsedTimer, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QTableWidget
 
 from app.result_index import DB_NAME, ResultIndex
 from gui.results_list import ResultsListWindow
@@ -205,6 +207,32 @@ print("application quit stopped index thread")
     assert "application quit stopped index thread" in result.stdout
 
 
+def test_structure_display_merges_adjacent_segments_and_parses_arc_times():
+    from gui.result_window import _merged_structure_segments, _parse_time_range, _structure_label_zh
+
+    source = [
+        {"start": 1.5, "end": 2.0, "label": "verse"},
+        {"start": 0.0, "end": 1.5, "label": "VERSE"},
+        {"start": 2.0, "end": 2.4, "label": "主歌"},
+        {"start": 2.5, "end": 3.0, "label": "chorus"},
+        {"start": 3.2, "end": 3.5, "label": "chorus"},
+        {"start": 3.5, "end": 4.0, "label": "unknown"},
+    ]
+    merged = _merged_structure_segments(source)
+
+    assert merged == [
+        {"start": 0.0, "end": 2.4, "label": "主歌"},
+        {"start": 2.5, "end": 3.0, "label": "副歌"},
+        {"start": 3.2, "end": 3.5, "label": "副歌"},
+        {"start": 3.5, "end": 4.0, "label": "unknown"},
+    ]
+    assert source[0]["label"] == "verse"
+    assert _structure_label_zh("pre-chorus") == "预副歌"
+    assert _parse_time_range("0:30–1:02") == (30.0, 62.0)
+    assert _parse_time_range("2:03:04") == (7384.0, 7384.0)
+    assert _parse_time_range("not a time") is None
+
+
 def test_result_dynamic_tracks_structure_and_reload(tmp_path, app, monkeypatch):
     import wave
     from gui.result_window import ResultWindow, QMediaPlayer
@@ -222,27 +250,55 @@ def test_result_dynamic_tracks_structure_and_reload(tmp_path, app, monkeypatch):
             {"id": "vocals", "label": "人声", "path": str(audio), "status": "done", "role": "reference"},
             {"id": "failed", "path": str(audio), "status": "failed"}]},
         "structure": {"status": "done", "bpm": 120, "beats": [0, 1], "downbeats": [0],
-                      "beat_positions": [1, 2], "segments": [{"start": 1, "end": 3, "label": "主歌"}]},
+                      "beat_positions": [1, 2], "segments": [
+                          {"start": 0, "end": 1.5, "label": "verse"},
+                          {"start": 1.5, "end": 2.3, "label": "VERSE"},
+                          {"start": 2.3, "end": 3, "label": "chorus"}]},
+        "story": {
+            "emotional_arc": [
+                {"time": "0:00", "emotion": "平静", "valence": 0.2, "arousal": 0.3},
+                {"time": "0:03", "emotion": "高涨", "valence": 0.8, "arousal": 0.7}],
+            "narrative_arc": [
+                {"section": "开端", "time": "0:00-0:01", "content": "故事开始"},
+                {"section": "转折", "time": "0:01-0:03", "content": "情绪发生变化"}]},
         "lyrics": {"lines": [{"start": 1.2, "end": 2, "text": "测试"}]}
     }), encoding="utf-8")
     window = ResultWindow(path)
     try:
         window.show()
         assert QTest.qWaitForWindowExposed(window)
+        window.tabs.setCurrentWidget(window.structure_tab)
+        app.processEvents()
+        screenshot = tmp_path / "song-timeline.png"
+        assert app.primaryScreen().grabWindow(int(window.winId())).save(str(screenshot))
+        print(f"Song timeline screenshot: {screenshot}")
         assert "unknown_track" in window.stem_rows
         references = [key for key in window.stems if key.startswith("instruments:")]
         assert len(references) == 1 and references[0] != "vocals"
         assert "参考" in window.stem_labels[references[0]]
-        assert window.segments_table.item(0, 2).text() == "主歌"
+        assert not window.structure_tab.findChildren(QTableWidget)
+        assert window.structure_timeline.energy_envelope
+        assert len(window.result["structure"]["segments"]) == 3
+        assert window.result["structure"]["segments"][0]["label"] == "verse"
+        assert len(window.structure_timeline.emotional_arc) == 2
+        assert len(window.structure_timeline.narrative_arc) == 2
+        timeline = window.structure_timeline
+        timeline_left, _, timeline_width = timeline._plot()
+        hover_x = timeline._time_x(0.5, timeline_left, timeline_width)
+        timeline.mouseMoveEvent(SimpleNamespace(position=lambda: QPoint(hover_x, 243)))
+        assert "故事开始" in timeline.toolTip()
+        timeline.mouseMoveEvent(SimpleNamespace(position=lambda: QPoint(hover_x, 50)))
+        assert "主歌" in timeline.toolTip()
         calls = []
         original = window.play_stem
         monkeypatch.setattr(window, "play_stem", lambda name, **kw: calls.append((name, kw)))
         window._play_lyric_row(0, 0)
         window.tabs.setCurrentWidget(window.structure_tab)
         app.processEvents()
-        rect = window.segments_table.visualItemRect(window.segments_table.item(0, 2))
-        QTest.mouseClick(window.segments_table.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
-        assert calls == [("vocals", {"seconds": 1.2}), (window._mix_id, {"seconds": 1})]
+        left, _, width = window.structure_timeline._plot()
+        segment_x = window.structure_timeline._time_x(0.5, left, width)
+        QTest.mouseClick(window.structure_timeline, Qt.MouseButton.LeftButton, pos=QPoint(segment_x, 50))
+        assert calls[-1] == (window._mix_id, {"seconds": pytest.approx(0.5, abs=0.02)})
         window.tabs.setCurrentWidget(window.structure_tab)
         app.processEvents()
         QTest.mouseClick(window.structure_timeline, Qt.MouseButton.LeftButton, pos=window.structure_timeline.rect().center())
@@ -258,6 +314,47 @@ def test_result_dynamic_tracks_structure_and_reload(tmp_path, app, monkeypatch):
             assert window.player.source().isEmpty()
             assert window.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
         app.processEvents()
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_story_disclaimer_stays_fixed_and_legacy_report_is_cleaned(tmp_path, app):
+    from gui.result_window import ResultWindow
+
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps({
+        "filename": "Story test", "duration": 0,
+        "story": {"one_sentence": "A supported reading.", "confidence": "high"},
+    }), encoding="utf-8")
+    report_dir = tmp_path / "story"
+    report_dir.mkdir()
+    (report_dir / "report.md").write_text(
+        "# Report\n\n## 故事概要\n正文保留。\n\n"
+        "## 置信度\nhigh\n\n## 局限\n旧局限\n\n## 声明\n旧声明\n",
+        encoding="utf-8",
+    )
+    window = ResultWindow(path)
+    try:
+        window.show()
+        assert QTest.qWaitForWindowExposed(window)
+        assert "故事置信度" not in [label.text() for label in window.overview_tab.findChildren(QLabel)]
+        assert "正文保留" in window.story_view.toPlainText()
+        assert "置信度" not in window.story_view.toPlainText()
+        assert "旧局限" not in window.story_view.toPlainText()
+        assert "旧声明" not in window.story_view.toPlainText()
+        assert window.disclaimer_label.text() == "以上为基于歌词文本与音频特征的解读，不代表作者真实经历。"
+        window.tabs.setCurrentWidget(window.raw_tab)
+        app.processEvents()
+        assert window.disclaimer_label.isVisible()
+
+        path.write_text(json.dumps({
+            "filename": "Story test", "duration": 0,
+            "story": {"status": "failed", "error": "invalid JSON"},
+        }), encoding="utf-8")
+        window.load_result(path)
+        assert "故事分析失败" in window.story_view.toPlainText()
     finally:
         window.close()
         window.deleteLater()
@@ -289,7 +386,7 @@ def test_help_menu_version_and_contact_dialogs(tmp_path, app, monkeypatch):
         assert [action.text() for action in help_menu.actions()] == ["关于", "版本信息…", "联系我们…"]
         window.show_version_info()
         version = window.version_dialog
-        assert version.current_label.text() == "当前版本：0.3.1"
+        assert version.current_label.text() == "当前版本：0.3.2"
         assert version._reply is None
         window.show_version_info()
         assert window.version_dialog is version
@@ -312,21 +409,140 @@ def test_help_menu_version_and_contact_dialogs(tmp_path, app, monkeypatch):
         app.processEvents()
 
 
+def test_main_splitter_sizes_restore_and_invalid_state_falls_back(tmp_path, app, monkeypatch):
+    from PySide6.QtCore import QSettings
+    import gui.main_window as main_window
+
+    settings_path = tmp_path / "ui.ini"
+    monkeypatch.setattr(
+        main_window, "QSettings",
+        lambda: QSettings(str(settings_path), QSettings.Format.IniFormat),
+    )
+    for method in ("_check_dependencies", "_detect_device", "_ensure_ffmpeg"):
+        monkeypatch.setattr(main_window.MainWindow, method, lambda self: None)
+
+    first = main_window.MainWindow()
+    try:
+        first.show()
+        assert QTest.qWaitForWindowExposed(first)
+        default_sizes = first.main_splitter.sizes()
+        assert abs(default_sizes[0] / sum(default_sizes) - 710 / 1210) < 0.01
+        first.main_splitter.setSizes([900, 300])
+        first._save_splitter_state()
+        saved_sizes = first.main_splitter.sizes()
+    finally:
+        first.close()
+        first.deleteLater()
+        app.processEvents()
+
+    second = main_window.MainWindow()
+    try:
+        second.show()
+        assert QTest.qWaitForWindowExposed(second)
+        assert second.main_splitter.sizes() == saved_sizes
+    finally:
+        second.close()
+        second.deleteLater()
+        app.processEvents()
+
+    QSettings(str(settings_path), QSettings.Format.IniFormat).setValue(
+        "ui/main_splitter_state", b"invalid"
+    )
+    third = main_window.MainWindow()
+    try:
+        third.show()
+        assert QTest.qWaitForWindowExposed(third)
+        assert third.main_splitter.sizes() == default_sizes
+    finally:
+        third.close()
+        third.deleteLater()
+        app.processEvents()
+
+
 def test_gui_settings_stage_defaults_and_save(app, monkeypatch):
     from gui.settings_dialog import SettingsDialog
     import gui.settings_dialog as settings
     saved = []
     monkeypatch.setattr(settings, "save_config", lambda cfg: saved.append(cfg))
     dialog = SettingsDialog({"soniox": {}, "llm": {}, "pipeline": {}})
-    assert dialog.enable_instruments.isChecked()
+    assert dialog.llm_max_tokens.value() == 50000
     assert dialog.enable_structure.isChecked()
-    dialog.enable_instruments.setChecked(False)
     dialog.model_python.setText(sys.executable)
     dialog._save()
-    assert saved[0]["pipeline"]["enable_instruments"] is False
     assert saved[0]["pipeline"]["enable_structure"] is True
     assert saved[0]["pipeline"]["model_python"] == sys.executable
     dialog.deleteLater()
+
+
+def test_main_window_song_queue_progress_results_and_log_path(tmp_path, app, monkeypatch):
+    from gui.main_window import MainWindow
+
+    for method in ("_check_dependencies", "_detect_device", "_ensure_ffmpeg"):
+        monkeypatch.setattr(MainWindow, method, lambda self: None)
+    song = tmp_path / "song.wav"
+    song.write_bytes(b"audio")
+    window = MainWindow()
+    opened = []
+    try:
+        monkeypatch.setattr(window, "open_result_viewer", lambda path=None: opened.append(path))
+        window.show()
+        assert QTest.qWaitForWindowExposed(window)
+        window.add_files([str(song)])
+        for index in range(30):
+            extra_song = tmp_path / f"song-{index}.wav"
+            extra_song.write_bytes(b"audio")
+            window.add_files([str(extra_song)])
+        assert window.batch_list.count() == 31
+        assert not window.batch_group.isHidden()
+        assert window.batch_list.verticalScrollMode() == window.batch_list.ScrollMode.ScrollPerPixel
+        assert window.batch_list.verticalScrollBar().maximum() > 0
+        assert window.batch_list.itemWidget(window.batch_list.item(0)).title_label.full_text == "song"
+        assert window.batch_queue[0]["status"] == "pending"
+
+        window._current_file = song
+        window.batch_queue[0]["status"] = "running"
+        window._set_stage_row("prepare", "running", 0.5, "处理中")
+        card = window.batch_list.itemWidget(window.batch_list.item(0))
+        assert card.progress.value == window.batch_queue[0]["progress"]
+        assert card.progress.status == "running"
+        assert card.progress.COLORS["done"] != card.progress.COLORS["error"]
+
+        result = tmp_path / "result.json"
+        result.write_text("{}", encoding="utf-8")
+        window.batch_queue[0]["result"] = str(result)
+        window._refresh_batch_table()
+        assert card.open_button.isEnabled()
+        card.open_button.click()
+        assert opened == [str(result)]
+        QTest.mouseDClick(card, Qt.MouseButton.LeftButton)
+        assert opened[-1] == str(result)
+        screenshot = tmp_path / "song-queue-cards.png"
+        assert app.primaryScreen().grabWindow(int(window.winId())).save(str(screenshot))
+        print(f"Song queue screenshot: {screenshot}")
+
+        window.batch_list.setCurrentRow(1)
+        window.remove_selected_batch()
+        assert window.batch_list.count() == 30
+        window.clear_batch()
+        assert window.batch_list.count() == 0
+        assert not window.btn_remove_batch.isEnabled()
+
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+        log_path = workdir / "run.log"
+        log_path.write_text("log", encoding="utf-8")
+        window.workdir = workdir
+        window._update_log_path_button()
+        assert window.btn_copy_log.isEnabled()
+        window.copy_log_path()
+        assert app.clipboard().text() == str(log_path)
+        window.workdir = None
+        window._update_log_path_button()
+        assert not window.btn_copy_log.isEnabled()
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
 
 
 def test_gui_stage_order_and_partial_event(app, monkeypatch):
@@ -335,11 +551,10 @@ def test_gui_stage_order_and_partial_event(app, monkeypatch):
         monkeypatch.setattr(MainWindow, method, lambda self: None)
     window = MainWindow()
     try:
-        assert [key for key, _ in STAGES] == ["prepare", "separate", "instruments", "asr", "structure", "rhythm", "harmony", "melody", "emotion", "story"]
-        window._handle_event(json.dumps({"type": "stage", "id": "instruments", "status": "blocked", "target_id": "piano", "progress": 0.5}))
+        assert [key for key, _ in STAGES] == ["prepare", "separate", "asr", "structure", "rhythm", "harmony", "melody", "emotion", "story"]
+        window._handle_event(json.dumps({"type": "stage", "id": "structure", "status": "blocked", "progress": 0.5}))
         assert window._result_partial
-        assert window.table.item(2, 1).text() == "受阻"
-        assert "piano" in window.table.item(2, 3).text()
+        assert window.table.item(3, 1).text() == "受阻"
         window.batch_files = [__import__('pathlib').Path("song.wav")]
         window._finish_batch(success=True)
         assert "部分完成" in window.status_label.text()

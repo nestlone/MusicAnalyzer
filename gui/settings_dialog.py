@@ -92,7 +92,7 @@ class SettingsDialog(QDialog):
         self.llm_max_tokens = QSpinBox()
         self.llm_max_tokens.setRange(512, 65536)
         self.llm_max_tokens.setSingleStep(512)
-        self.llm_max_tokens.setValue(int(llm.get("max_tokens", 8192)))
+        self.llm_max_tokens.setValue(int(llm.get("max_tokens", 50000)))
         self.llm_timeout = QSpinBox()
         self.llm_timeout.setRange(30, 1200)
         self.llm_timeout.setValue(int(llm.get("timeout", 300)))
@@ -181,8 +181,6 @@ class SettingsDialog(QDialog):
         self.hf_endpoint = QLineEdit(downloads.get("hf_endpoint", ""))
         self.hf_endpoint.setPlaceholderText("留空自动选择，例如 https://hf-mirror.com")
 
-        self.enable_instruments = QCheckBox("启用乐器参考轨（整阶段）")
-        self.enable_instruments.setChecked(bool(pipeline.get("enable_instruments", True)))
         self.enable_structure = QCheckBox("启用曲式结构分析（整阶段）")
         self.enable_structure.setChecked(bool(pipeline.get("enable_structure", True)))
         self.model_python = QLineEdit(str(pipeline.get("model_python") or ""))
@@ -192,7 +190,6 @@ class SettingsDialog(QDialog):
         model_browse = QPushButton("选择已有 Python")
         model_browse.clicked.connect(self._browse_model_python)
         model_row.addWidget(model_browse)
-        form.addRow("", self.enable_instruments)
         form.addRow("", self.enable_structure)
         form.addRow("模型 Python", model_row)
         form.addRow("分轨方式", self.separator)
@@ -229,7 +226,6 @@ class SettingsDialog(QDialog):
         if model_python and not Path(model_python).expanduser().is_file():
             QMessageBox.warning(self, "模型 Python 不可用", "请选择已经存在的 Python 可执行文件，或留空。")
             return
-        self.cfg["pipeline"]["enable_instruments"] = self.enable_instruments.isChecked()
         self.cfg["pipeline"]["enable_structure"] = self.enable_structure.isChecked()
         self.cfg["pipeline"]["model_python"] = str(Path(model_python).expanduser()) if model_python else ""
         soniox = self.cfg["soniox"]
