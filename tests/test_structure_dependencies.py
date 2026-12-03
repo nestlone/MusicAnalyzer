@@ -1,7 +1,20 @@
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import structure_dependencies as installer
+
+
+def test_natten_compatibility_patch_is_valid_git_diff():
+    patch = Path(__file__).resolve().parents[1] / "model_compat" / "natten-0.14.6-msvc.patch"
+    result = subprocess.run(
+        ["git", "apply", "--numstat", str(patch)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert len(result.stdout.splitlines()) == 5
 
 
 def test_ready_structure_dependencies_are_not_reinstalled():
