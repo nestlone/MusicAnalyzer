@@ -416,6 +416,7 @@ class MainWindow(QMainWindow):
         self.ffmpeg_thread: FfmpegInstallThread | None = None
         self.ffmpeg_ready = False
         self.link_jobs: dict[LinkExtractThread, dict] = {}
+        self._auto_analyze = False
         self.results_window = None
         self.version_dialog = None
         self.contact_dialog = None
@@ -959,6 +960,11 @@ class MainWindow(QMainWindow):
                 entry["result"] = ""
                 job["last_name"] = audio_path.name
                 self._log("INFO", f"链接音频已提取：{audio_path}")
+                if self.running and not any(
+                    os.path.normcase(str(existing)) == os.path.normcase(str(audio_path))
+                    for existing in self.batch_files
+                ):
+                    self.batch_files.append(audio_path)
         else:
             if entry is not None:
                 entry["status"] = "error"
@@ -981,6 +987,7 @@ class MainWindow(QMainWindow):
         job = self.link_jobs.pop(sender, None)
         if job is None:
             self._update_queue_ui()
+            self._maybe_auto_start_analysis()
             return
         if fail_count:
             self.status_label.setText(
@@ -991,6 +998,15 @@ class MainWindow(QMainWindow):
         elif ok_count:
             self.status_label.setText(f"已提取音频并加入队列：{ok_count} 首")
         self._update_queue_ui()
+        self._maybe_auto_start_analysis()
+
+    def _maybe_auto_start_analysis(self) -> None:
+        if not self._auto_analyze or self.running or self.link_jobs:
+            return
+        self._auto_analyze = False
+        if any(isinstance(entry.get("path"), Path) and entry.get("status") == "pending"
+               for entry in self.batch_queue):
+            self.start_analysis()
 
     def _collect_audio(self, paths) -> list[Path]:
         found: list[Path] = []
@@ -1077,7 +1093,7 @@ class MainWindow(QMainWindow):
             f"开始批量分析（{ready_count}）" if ready_count > 1 else "开始分析"
         )
         busy_link = bool(self.link_jobs)
-        self.btn_start.setEnabled(not self.running and ready_count > 0 and not busy_link)
+        self.btn_start.setEnabled(not self.running and (ready_count > 0 or busy_link))
         self.link_input.setEnabled(True)
         self.btn_extract_link.setEnabled(not self.running)
         self.btn_pick_files.setEnabled(not self.running and not busy_link)
@@ -1175,13 +1191,14 @@ class MainWindow(QMainWindow):
     def start_analysis(self) -> None:
         if self.running:
             return
-        if self.link_jobs:
-            self.status_label.setText("正在提取链接音频，请稍候")
-            return
         files = [entry["path"] for entry in self.batch_queue if isinstance(entry.get("path"), Path)]
         if not files and self.selected_file:
             files = [self.selected_file]
         if not files:
+            if self.link_jobs:
+                self._auto_analyze = True
+                self.status_label.setText("等待音频提取完成后自动开始分析")
+                self._log("INFO", "已排队：音频提取完成后自动开始分析")
             return
         self.cfg = load_config()
         pipeline_cfg = self.cfg.get("pipeline", {})
@@ -1220,6 +1237,7 @@ class MainWindow(QMainWindow):
             return
 
         self._output_root = output_root
+        self._auto_analyze = bool(self.link_jobs)
         self.batch_files = [Path(path) for path in files]
         self.batch_active = len(files) > 1
         self.batch_index = 0
@@ -1378,6 +1396,7 @@ class MainWindow(QMainWindow):
     def cancel_analysis(self) -> None:
         if not self.running:
             return
+        self._auto_analyze = False
         self.batch_cancelled = True
         self._log("WARN", "用户取消分析")
         self.status_label.setText("取消中")

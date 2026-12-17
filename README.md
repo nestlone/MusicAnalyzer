@@ -27,7 +27,7 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 - 启动 GUI
 - 以后每次启动自动检查 GitHub Release 更新；有新版本时下载并校验 SHA-256，保留 `.venv`、`config.json` 和 `outputs`
 
-前置条件：64 位 Python 3.10+、Git for Windows 和可用于 Python 扩展的 Microsoft C++ Build Tools。ffmpeg/ffprobe 缺失时会自动下载到安装目录的 `tools/ffmpeg/bin`（约 120MB）。allin1/NATTEN 首次安装需要联网编译；首次曲式分析时再下载模型权重。
+前置条件：64 位 Python 3.10+、Git for Windows 和可用于 Python 扩展的 Microsoft C++ Build Tools（缺失时 `setup.bat` 会自动下载安装 Visual Studio Build Tools 的 C++ 桌面开发工作负载，需要管理员授权且耗时较长）。ffmpeg/ffprobe 缺失时会自动下载到安装目录的 `tools/ffmpeg/bin`（约 120MB）。allin1/NATTEN 首次安装需要联网编译；首次曲式分析时再下载模型权重。
 
 便携模式：把启动器放在一个目录，并在旁边创建空文件 `portable.flag`，安装目录就变成启动器所在目录。
 

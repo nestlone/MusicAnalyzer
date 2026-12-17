@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QTabWidget,
     QTableWidget,
@@ -560,6 +561,28 @@ class StemRow(QFrame):
         self.time_label.setText(f"00:00 / {_fmt_time(duration)}")
 
 
+class _ElidedLabel(QLabel):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.full_text = ""
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def set_full_text(self, text: str) -> None:
+        self.full_text = str(text)
+        self.setToolTip(self.full_text)
+        self._update_elided()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def _update_elided(self) -> None:
+        QLabel.setText(self, QFontMetrics(self.font()).elidedText(
+            self.full_text, Qt.TextElideMode.ElideMiddle, max(0, self.width())
+        ))
+
+
 class ResultWindow(QMainWindow):
     def __init__(self, result_path: str | Path | None = None, parent=None) -> None:
         super().__init__(parent)
@@ -592,7 +615,7 @@ class ResultWindow(QMainWindow):
         header = QHBoxLayout()
         self.title_label = QLabel("分析结果")
         self.title_label.setObjectName("Title")
-        self.path_label = QLabel("")
+        self.path_label = _ElidedLabel()
         self.path_label.setObjectName("Hint")
         btn_output = QPushButton("打开输出目录")
         btn_output.clicked.connect(self.open_output)
@@ -755,7 +778,7 @@ class ResultWindow(QMainWindow):
         self.workdir = Path(data.get("workdir") or path.parent)
         self.setWindowTitle(f"分析结果 · {data.get('filename', path.stem)}")
         self.title_label.setText(data.get("filename", path.stem))
-        self.path_label.setText(str(path))
+        self.path_label.set_full_text(str(path))
         self._populate_overview()
         self._populate_player()
         self._populate_lyrics()

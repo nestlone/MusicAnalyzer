@@ -718,3 +718,62 @@ def test_download_task_error_raises(tmp_path):
         link_audio.download_task(
             {"kind": "error", "error": "该抖音视频不存在或无法访问"}, tmp_path
         )
+
+
+def test_main_window_start_enabled_while_extracting_and_queues_auto_start(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    import gui.main_window as main_window
+
+    app = QApplication.instance() or QApplication([])
+    for method in ("_check_dependencies", "_detect_device", "_ensure_ffmpeg"):
+        monkeypatch.setattr(main_window.MainWindow, method, lambda self: None)
+    window = main_window.MainWindow()
+    try:
+        entry = {"path": None, "url": "https://v.douyin.com/abc/", "title": "作品",
+                 "status": "extracting", "result": "", "progress": 10, "detail": ""}
+        window.batch_queue.append(entry)
+        window.link_jobs[object()] = {"entries": {0: entry}, "errors": [], "last_name": ""}
+        window._update_queue_ui()
+        assert window.btn_start.isEnabled()
+        window.start_analysis()
+        assert window._auto_analyze is True
+        assert "等待" in window.status_label.text()
+    finally:
+        window.link_jobs.clear()
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+
+def test_maybe_auto_start_analysis_after_extraction(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+    import gui.main_window as main_window
+
+    app = QApplication.instance() or QApplication([])
+    for method in ("_check_dependencies", "_detect_device", "_ensure_ffmpeg"):
+        monkeypatch.setattr(main_window.MainWindow, method, lambda self: None)
+    audio = tmp_path / "song.mp3"
+    audio.write_bytes(b"mp3")
+    window = main_window.MainWindow()
+    try:
+        started = []
+        monkeypatch.setattr(window, "start_analysis", lambda: started.append(True))
+        window.batch_queue.append({
+            "path": audio, "title": "song", "status": "pending",
+            "result": "", "progress": 0, "detail": "",
+        })
+        window._auto_analyze = True
+        window._maybe_auto_start_analysis()
+        assert started == [True]
+        assert window._auto_analyze is False
+
+        started.clear()
+        window._auto_analyze = True
+        window.batch_queue.clear()
+        window._maybe_auto_start_analysis()
+        assert started == []
+        assert window._auto_analyze is False
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
