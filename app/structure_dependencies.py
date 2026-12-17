@@ -47,9 +47,13 @@ def _pip(*args: str, timeout: int = 3600, env: dict | None = None) -> None:
     subprocess.run(command, check=True, timeout=timeout, env=env)
 
 
+def _base_version(distribution: str) -> str:
+    return version(distribution).split("+", 1)[0]
+
+
 def _verify() -> bool:
     try:
-        if version("allin1") != "1.1.0" or version("natten") != "0.14.6":
+        if _base_version("allin1") != "1.1.0" or _base_version("natten") != "0.14.6":
             return False
         allin1 = importlib.import_module("allin1")
         madmom = importlib.import_module("madmom")
@@ -74,6 +78,9 @@ def ensure() -> None:
 
     torch = importlib.import_module("torch")
     print(f"使用现有 PyTorch {torch.__version__}；不会重装 Torch。", flush=True)
+    build_env = os.environ.copy()
+    scripts = str(Path(sys.executable).parent)
+    build_env["PATH"] = scripts + os.pathsep + build_env.get("PATH", "")
     pip_index = os.environ.get("PIP_INDEX_URL")
     index_args = ("--index-url", pip_index) if pip_index else ()
     _pip(*index_args, "cython>=3,<4", "cmake", "ninja", "pytest-runner")
@@ -93,8 +100,10 @@ def ensure() -> None:
         _pip(*index_args, "mido>=1.2.6", "hydra-core", "omegaconf",
              "huggingface_hub", "matplotlib")
         _pip(*index_args, "--no-deps", str(allin1_src))
-        _pip(*index_args, "--no-build-isolation", "--no-deps", str(madmom_src), timeout=3600)
-        _pip(*index_args, "--no-build-isolation", "--no-deps", str(natten_src), timeout=7200)
+        _pip(*index_args, "--no-build-isolation", "--no-deps", str(madmom_src),
+             timeout=3600, env=build_env)
+        _pip(*index_args, "--no-build-isolation", "--no-deps", str(natten_src),
+             timeout=7200, env=build_env)
 
     if not _verify():
         raise RuntimeError("allin1 依赖安装后仍无法导入；请查看上方构建日志并重试。")

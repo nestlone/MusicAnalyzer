@@ -53,3 +53,17 @@ def test_missing_structure_stack_installs_pinned_sources_without_torch(monkeypat
     assert cloned["SHI-Labs/NATTEN"][0] == installer.NATTEN_TAG
     assert pip_install.call_count == 5
     assert all("torch" not in " ".join(call.args).lower() for call in pip_install.call_args_list)
+
+
+def test_local_natten_version_suffix_is_accepted(monkeypatch):
+    import sys
+    import types
+
+    functional = types.ModuleType("natten.functional")
+    for name in ("natten1dav", "natten1dqkrpb", "natten2dav", "natten2dqkrpb"):
+        setattr(functional, name, object())
+    monkeypatch.setitem(sys.modules, "natten", types.ModuleType("natten"))
+    monkeypatch.setitem(sys.modules, "natten.functional", functional)
+    with patch.object(installer, "version", side_effect=["1.1.0", "0.14.6+musiccompat3"]), \
+         patch.object(installer.importlib, "import_module", side_effect=lambda name: object()):
+        assert installer._verify() is True

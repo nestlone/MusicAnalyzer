@@ -36,8 +36,8 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 ```bat
 build_launcher.bat
 git add <发布文件>
-git commit -m "Release v0.3.9"
-git tag v0.3.9
+git commit -m "Release v0.3.10"
+git tag v0.3.10
 git push origin main --tags
 ```
 
