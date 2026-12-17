@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QProcess, QProcessEnvironment, QRectF, QSize, Qt, QSettings, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QFontMetrics, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -20,12 +20,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -33,13 +35,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import ffmpeg_tools
+from app import ffmpeg_tools, link_audio
 from app.config import CONFIG_PATH, load_config
 from gui.help_dialogs import ContactDialog, VersionInfoDialog
 from gui.settings_dialog import SettingsDialog
 from gui.styles import APP_QSS
 
 ROOT = Path(__file__).resolve().parent.parent
+LINK_DOWNLOAD_DIR = ROOT / "downloads"
 SUPPORTED = {
     ".wav",
     ".mp3",
@@ -72,6 +75,7 @@ STATUS_STYLE = {
     "blocked": ("受阻", "#b26a00"),
     "failed": ("失败", "#b00020"),
     "pending": ("等待中", "#8a91a3"),
+    "extracting": ("提取中", "#2f5fd0"),
     "running": ("运行中", "#2f5fd0"),
     "done": ("完成", "#1f8a4c"),
     "skipped": ("跳过", "#8a91a3"),
@@ -128,6 +132,7 @@ class ElidedLabel(QLabel):
         super().__init__(parent)
         self.full_text = text
         self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.setToolTip(text)
         self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
         self._update_elided_text()
@@ -143,8 +148,15 @@ class ElidedLabel(QLabel):
 
     def _update_elided_text(self) -> None:
         self.setText(QFontMetrics(self.font()).elidedText(
-            self.full_text, Qt.TextElideMode.ElideMiddle, max(0, self.width())
+            self.full_text, Qt.TextElideMode.ElideRight, max(0, self.width())
         ))
+
+
+def queue_entry_title(entry: dict) -> str:
+    path = entry.get("path")
+    if isinstance(path, Path):
+        return str(entry.get("title") or path.stem)
+    return str(entry.get("title") or entry.get("url") or "链接")
 
 
 class QueueSongCard(QFrame):
@@ -164,9 +176,9 @@ class QueueSongCard(QFrame):
         details = QVBoxLayout()
         details.setContentsMargins(0, 0, 0, 0)
         details.setSpacing(3)
-        self.title_label = ElidedLabel(entry["path"].stem)
+        self.title_label = ElidedLabel(queue_entry_title(entry))
         self.title_label.setObjectName("QueueSongTitle")
-        self.status_label = QLabel()
+        self.status_label = ElidedLabel("")
         self.status_label.setObjectName("QueueSongStatus")
         details.addWidget(self.title_label)
         details.addWidget(self.status_label)
@@ -218,12 +230,16 @@ class QueueSongCard(QFrame):
         self.style().polish(self)
 
     def update_entry(self, entry: dict) -> None:
-        path = entry["path"]
-        self.title_label.set_full_text(path.stem)
-        self.title_label.setToolTip(str(path))
+        path = entry.get("path")
+        self.title_label.set_full_text(queue_entry_title(entry))
+        self.title_label.setToolTip(
+            str(path) if isinstance(path, Path) else str(entry.get("url") or "")
+        )
         status = entry.get("status", "pending")
-        label = STATUS_STYLE.get(status, STATUS_STYLE["pending"])[0]
-        self.status_label.setText(label)
+        label, color = STATUS_STYLE.get(status, STATUS_STYLE["pending"])
+        detail = str(entry.get("detail") or "").strip()
+        self.status_label.set_full_text(f"{label} · {detail}" if detail else label)
+        self.status_label.setStyleSheet(f"color: {color};")
         self.progress.set_progress(entry.get("progress", 0), status)
         result = entry.get("result") or ""
         self.open_button.setProperty("resultPath", result)
@@ -242,10 +258,10 @@ class DropZone(QFrame):
         self.setMinimumHeight(110)
         layout = QVBoxLayout(self)
         label = QLabel(
-            "<div style='font-size:20px;font-weight:600;'>拖拽音乐文件或文件夹到这里</div>"
+            "<div style='font-size:20px;font-weight:600;'>拖拽音乐文件、文件夹或链接 TXT 到这里</div>"
             "<div style='margin-top:8px;color:#7a8194;'>可一次拖入多首，或点击选择文件</div>"
             "<div style='margin-top:6px;color:#9aa2b5;font-size:12px;'>"
-            "wav / mp3 / flac / m4a / aac / ogg / opus / mp4</div>"
+            "wav / mp3 / flac / m4a / aac / ogg / opus / mp4 · 链接 TXT（一行一个链接）</div>"
         )
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -258,7 +274,7 @@ class DropZone(QFrame):
             path = Path(url.toLocalFile())
             if path.is_dir():
                 return True
-            if path.is_file() and path.suffix.lower() in SUPPORTED:
+            if path.is_file() and path.suffix.lower() in SUPPORTED | {".txt"}:
                 return True
         return False
 
@@ -268,7 +284,7 @@ class DropZone(QFrame):
         found: list[str] = []
         for url in event.mimeData().urls():
             path = Path(url.toLocalFile())
-            if path.is_file() and path.suffix.lower() in SUPPORTED:
+            if path.is_file() and (path.suffix.lower() in SUPPORTED or path.suffix.lower() == ".txt"):
                 found.append(str(path))
             elif path.is_dir():
                 for child in path.rglob("*"):
@@ -323,6 +339,55 @@ class FfmpegInstallThread(QThread):
             self.done.emit(False, str(exc))
 
 
+class LinkExtractThread(QThread):
+    log = Signal(str)
+    progress = Signal(int, int)
+    task_added = Signal(int, str, str)
+    task_done = Signal(int, bool, str, str)
+    batch_done = Signal(int, int)
+
+    def __init__(self, inputs: list[str], dest_dir: Path, *, api_base: str = "", api_key: str = "") -> None:
+        super().__init__()
+        self.inputs = list(inputs)
+        self.dest_dir = dest_dir
+        self.api_base = api_base
+        self.api_key = api_key
+
+    def run(self) -> None:
+        succeeded = 0
+        failed = 0
+        try:
+            tasks = link_audio.resolve_inputs(
+                self.inputs, self.api_base, self.api_key, log=self.log.emit
+            )
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc).strip() or type(exc).__name__
+            self.task_added.emit(0, self.inputs[0] if self.inputs else "链接", "")
+            self.task_done.emit(0, False, "", message[:400])
+            self.batch_done.emit(0, 1)
+            return
+        for index, task in enumerate(tasks):
+            title = str(task.get("title") or task.get("url") or "链接")
+            tooltip = str(task.get("tooltip") or title)
+            self.task_added.emit(index, title, tooltip)
+        for index, task in enumerate(tasks):
+            self.progress.emit(index, 0)
+            try:
+                path = link_audio.download_task(
+                    task, self.dest_dir,
+                    progress=lambda percent, i=index: self.progress.emit(i, percent),
+                    log=self.log.emit, api_base=self.api_base, api_key=self.api_key,
+                )
+            except Exception as exc:  # noqa: BLE001
+                message = str(exc).strip() or type(exc).__name__
+                failed += 1
+                self.task_done.emit(index, False, "", message[:400])
+            else:
+                succeeded += 1
+                self.task_done.emit(index, True, str(path), "")
+        self.batch_done.emit(succeeded, failed)
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -350,6 +415,7 @@ class MainWindow(QMainWindow):
         self._finished_handled = False
         self.ffmpeg_thread: FfmpegInstallThread | None = None
         self.ffmpeg_ready = False
+        self.link_jobs: dict[LinkExtractThread, dict] = {}
         self.results_window = None
         self.version_dialog = None
         self.contact_dialog = None
@@ -408,9 +474,27 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(hint)
 
         self.drop_zone = DropZone()
-        self.drop_zone.filesDropped.connect(self.add_files)
+        self.drop_zone.filesDropped.connect(self._on_files_dropped)
         self.drop_zone.clicked.connect(self.choose_files)
         left_layout.addWidget(self.drop_zone)
+
+        link_row = QHBoxLayout()
+        link_row.setSpacing(8)
+        self.link_input = QLineEdit()
+        self.link_input.setObjectName("LinkInput")
+        self.link_input.setPlaceholderText("粘贴抖音等视频链接或分享文本，自动提取音频")
+        palette = self.link_input.palette()
+        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor("#9aa2b5"))
+        self.link_input.setPalette(palette)
+        self.link_input.setClearButtonEnabled(True)
+        self.link_input.returnPressed.connect(self.extract_link)
+        self.btn_extract_link = QPushButton("提取音频")
+        self.btn_extract_link.setObjectName("LinkButton")
+        self.btn_extract_link.setToolTip("识别分享文本中的链接，下载并提取音频到队列")
+        self.btn_extract_link.clicked.connect(self.extract_link)
+        link_row.addWidget(self.link_input, 1)
+        link_row.addWidget(self.btn_extract_link)
+        left_layout.addLayout(link_row)
 
         self.file_label = QLabel("未选择文件")
         self.file_label.setObjectName("Hint")
@@ -705,6 +789,8 @@ class MainWindow(QMainWindow):
         self.overall.setValue(percent)
 
     def _on_ffmpeg_done(self, ok: bool, error: str) -> None:
+        if self.ffmpeg_thread is not None:
+            self.ffmpeg_thread.wait()
         self.ffmpeg_thread = None
         if ok:
             ffmpeg_tools.ensure_path()
@@ -740,6 +826,172 @@ class MainWindow(QMainWindow):
         if folder:
             self.add_files([folder])
 
+    def extract_link(self) -> None:
+        if self.running:
+            self.status_label.setText("分析进行中，暂不提取链接")
+            return
+        text = self.link_input.text().strip()
+        inputs = link_audio.extract_inputs(text)
+        if not inputs:
+            self.status_label.setText("请粘贴视频链接、主页链接、抖音号或分享文本")
+            self.link_input.setFocus()
+            return
+        self.link_input.clear()
+        self._start_link_extraction(inputs)
+
+    def _on_files_dropped(self, paths) -> None:
+        txt_files = [Path(p) for p in paths if Path(p).suffix.lower() == ".txt"]
+        audio_paths = [p for p in paths if Path(p).suffix.lower() != ".txt"]
+        if audio_paths:
+            self.add_files(audio_paths)
+        if txt_files:
+            self.extract_links_from_files(txt_files)
+
+    def extract_links_from_files(self, files) -> None:
+        if self.running:
+            self._log("WARN", "分析进行中，暂不提取链接")
+            return
+        inputs: list[str] = []
+        for file in files:
+            try:
+                found = link_audio.read_link_file(file)
+            except OSError as exc:
+                self._log("ERROR", f"读取链接 TXT 失败：{file.name}: {exc}")
+                continue
+            self._log("INFO", f"{file.name}：识别到 {len(found)} 个链接/抖音号")
+            for value in found:
+                if value not in inputs:
+                    inputs.append(value)
+        if not inputs:
+            self.status_label.setText("TXT 中未识别到链接或抖音号")
+            return
+        self._start_link_extraction(inputs)
+
+    def _start_link_extraction(self, inputs: list[str]) -> None:
+        if self.running or not inputs:
+            return
+        total = len(inputs)
+        if total > 1:
+            self.status_label.setText(f"正在解析输入（共 {total} 条）…")
+        else:
+            self.status_label.setText("正在解析链接…")
+        self._log("INFO", f"开始从 {total} 个输入项提取音频")
+        link_cfg = load_config().get("link_parse", {})
+        thread = LinkExtractThread(
+            inputs, LINK_DOWNLOAD_DIR,
+            api_base=str(link_cfg.get("api_base") or ""),
+            api_key=str(link_cfg.get("api_key") or ""),
+        )
+        thread.log.connect(self._on_link_log)
+        thread.task_added.connect(self._on_link_task_added)
+        thread.progress.connect(self._on_link_progress)
+        thread.task_done.connect(self._on_link_task_done)
+        thread.batch_done.connect(self._on_link_batch_done)
+        self.link_jobs[thread] = {"entries": {}, "errors": [], "last_name": ""}
+        self._update_queue_ui()
+        thread.start()
+
+    def _link_job(self) -> dict | None:
+        sender = self.sender()
+        if not isinstance(sender, LinkExtractThread):
+            return None
+        return self.link_jobs.get(sender)
+
+    def _on_link_log(self, message: str) -> None:
+        self._log("INFO", message)
+
+    def _on_link_task_added(self, index: int, title: str, tooltip: str) -> None:
+        job = self._link_job()
+        if job is None:
+            return
+        entry = {
+            "path": None,
+            "url": tooltip,
+            "title": title,
+            "status": "extracting",
+            "result": "",
+            "progress": 0,
+            "detail": "",
+        }
+        job["entries"][index] = entry
+        self.batch_queue.append(entry)
+        self._update_queue_ui()
+
+    def _on_link_progress(self, index: int, percent: int) -> None:
+        job = self._link_job()
+        if job is None:
+            return
+        entry = job["entries"].get(index)
+        if entry is None:
+            return
+        entry["progress"] = max(0, min(100, int(percent)))
+        self._refresh_batch_table()
+        total = len(job["entries"])
+        if total > 1:
+            self.status_label.setText(
+                f"正在提取音频（{index + 1}/{total}）… {entry['progress']}%"
+            )
+        else:
+            self.status_label.setText(f"正在提取音频… {entry['progress']}%")
+
+    def _on_link_task_done(self, index: int, ok: bool, path: str, error: str) -> None:
+        job = self._link_job()
+        if job is None:
+            return
+        entry = job["entries"].get(index)
+        if ok:
+            audio_path = Path(path).resolve()
+            already = any(
+                other is not entry and isinstance(other.get("path"), Path)
+                and os.path.normcase(str(other["path"])) == os.path.normcase(str(audio_path))
+                for other in self.batch_queue
+            )
+            if already:
+                if entry in self.batch_queue:
+                    self.batch_queue.remove(entry)
+                self._log("INFO", f"音频已在队列中：{audio_path.name}")
+            elif entry is not None:
+                entry["path"] = audio_path
+                entry["title"] = audio_path.stem
+                entry["status"] = "pending"
+                entry["progress"] = 0
+                entry["detail"] = ""
+                entry["result"] = ""
+                job["last_name"] = audio_path.name
+                self._log("INFO", f"链接音频已提取：{audio_path}")
+        else:
+            if entry is not None:
+                entry["status"] = "error"
+                entry["detail"] = error
+                entry["progress"] = 0
+            job["errors"].append(error)
+            self._log("ERROR", f"链接提取失败：{error}")
+        if self.selected_file is None:
+            for item in self.batch_queue:
+                if isinstance(item.get("path"), Path):
+                    self.selected_file = item["path"]
+                    break
+        self._update_queue_ui()
+
+    def _on_link_batch_done(self, ok_count: int, fail_count: int) -> None:
+        sender = self.sender()
+        if not isinstance(sender, LinkExtractThread):
+            return
+        sender.wait()
+        job = self.link_jobs.pop(sender, None)
+        if job is None:
+            self._update_queue_ui()
+            return
+        if fail_count:
+            self.status_label.setText(
+                f"链接提取完成：成功 {ok_count}，失败 {fail_count}（失败项已跳过）"
+            )
+        elif ok_count == 1 and job["last_name"]:
+            self.status_label.setText(f"已提取音频并加入队列：{job['last_name']}")
+        elif ok_count:
+            self.status_label.setText(f"已提取音频并加入队列：{ok_count} 首")
+        self._update_queue_ui()
+
     def _collect_audio(self, paths) -> list[Path]:
         found: list[Path] = []
         seen: set[str] = set()
@@ -761,12 +1013,14 @@ class MainWindow(QMainWindow):
         return found
 
     def add_files(self, paths) -> None:
-        if self.running:
-            self._log("WARN", "分析进行中，暂不添加新文件")
+        if self.running or self.link_jobs:
+            message = "分析进行中，暂不添加新文件" if self.running else "正在提取链接，请稍候"
+            self._log("WARN", message)
             return
         new_files = self._collect_audio(paths)
         existing = {
             os.path.normcase(str(entry["path"])) for entry in self.batch_queue
+            if isinstance(entry.get("path"), Path)
         }
         added = []
         for path in new_files:
@@ -775,7 +1029,8 @@ class MainWindow(QMainWindow):
                 continue
             existing.add(key)
             self.batch_queue.append(
-                {"path": path, "status": "pending", "result": "", "progress": 0}
+                {"path": path, "title": path.stem, "status": "pending",
+                 "result": "", "progress": 0, "detail": ""}
             )
             added.append(path)
         if not added:
@@ -793,37 +1048,53 @@ class MainWindow(QMainWindow):
 
     def _update_queue_ui(self) -> None:
         count = len(self.batch_queue)
+        ready = [entry for entry in self.batch_queue if isinstance(entry.get("path"), Path)]
+        ready_count = len(ready)
         self.queue_count.setText(f"共 {count} 首")
         self._refresh_batch_table()
         if count == 0:
             self.file_label.setText("未选择文件")
             self.selected_file = None
         elif count == 1:
-            path = self.batch_queue[0]["path"]
-            self.selected_file = path
-            try:
-                size_mb = path.stat().st_size / (1024 * 1024)
-                self.file_label.setText(f"{path.name}  ·  {size_mb:.1f} MB")
-            except OSError:
-                self.file_label.setText(path.name)
+            entry = self.batch_queue[0]
+            path = entry.get("path")
+            if isinstance(path, Path):
+                self.selected_file = path
+                try:
+                    size_mb = path.stat().st_size / (1024 * 1024)
+                    self.file_label.setText(f"{path.name}  ·  {size_mb:.1f} MB")
+                except OSError:
+                    self.file_label.setText(path.name)
+            else:
+                self.selected_file = None
+                self.file_label.setText(queue_entry_title(entry))
         else:
-            self.selected_file = self.batch_queue[0]["path"]
-            self.file_label.setText(f"{count} 首歌曲排队")
+            self.selected_file = ready[0]["path"] if ready else None
+            self.file_label.setText(
+                f"{ready_count} 首歌曲排队" if ready_count else f"{count} 个链接处理中"
+            )
         self.btn_start.setText(
-            f"开始批量分析（{count}）" if count > 1 else "开始分析"
+            f"开始批量分析（{ready_count}）" if ready_count > 1 else "开始分析"
         )
-        self.btn_start.setEnabled(not self.running and count > 0)
-        self.btn_pick_files.setEnabled(not self.running)
-        self.btn_pick_folder.setEnabled(not self.running)
-        self.btn_clear_batch.setEnabled(not self.running and count > 0)
-        self.btn_remove_batch.setEnabled(not self.running and self.batch_list.currentRow() >= 0)
+        busy_link = bool(self.link_jobs)
+        self.btn_start.setEnabled(not self.running and ready_count > 0 and not busy_link)
+        self.link_input.setEnabled(True)
+        self.btn_extract_link.setEnabled(not self.running)
+        self.btn_pick_files.setEnabled(not self.running and not busy_link)
+        self.btn_pick_folder.setEnabled(not self.running and not busy_link)
+        self.btn_clear_batch.setEnabled(not self.running and not busy_link and count > 0)
+        self.btn_remove_batch.setEnabled(
+            not self.running and not busy_link and self.batch_list.currentRow() >= 0
+        )
 
     def _queue_selection_changed(self, row: int) -> None:
         for index in range(self.batch_list.count()):
             card = self.batch_list.itemWidget(self.batch_list.item(index))
             if isinstance(card, QueueSongCard):
                 card.set_selected(index == row)
-        self.btn_remove_batch.setEnabled(not self.running and row >= 0)
+        self.btn_remove_batch.setEnabled(
+            not self.running and not self.link_jobs and row >= 0
+        )
 
     def _refresh_batch_table(self) -> None:
         selected = self.batch_list.currentRow()
@@ -876,6 +1147,9 @@ class MainWindow(QMainWindow):
     def remove_selected_batch(self) -> None:
         if self.running:
             return
+        if self.link_jobs:
+            self._log("WARN", "正在提取链接，请稍候")
+            return
         row = self.batch_list.currentRow()
         if row < 0 or row >= len(self.batch_queue):
             return
@@ -884,11 +1158,14 @@ class MainWindow(QMainWindow):
         self.batch_list.takeItem(row)
         if card is not None:
             card.deleteLater()
-        self._log("INFO", f"已从队列移除：{removed['path'].name}")
+        self._log("INFO", f"已从队列移除：{queue_entry_title(removed)}")
         self._update_queue_ui()
 
     def clear_batch(self) -> None:
         if self.running:
+            return
+        if self.link_jobs:
+            self._log("WARN", "正在提取链接，请稍候")
             return
         self.batch_queue.clear()
         self.selected_file = None
@@ -898,7 +1175,10 @@ class MainWindow(QMainWindow):
     def start_analysis(self) -> None:
         if self.running:
             return
-        files = [entry["path"] for entry in self.batch_queue]
+        if self.link_jobs:
+            self.status_label.setText("正在提取链接音频，请稍候")
+            return
+        files = [entry["path"] for entry in self.batch_queue if isinstance(entry.get("path"), Path)]
         if not files and self.selected_file:
             files = [self.selected_file]
         if not files:
@@ -946,9 +1226,12 @@ class MainWindow(QMainWindow):
         self.batch_cancelled = False
         self._current_file = None
         for entry in self.batch_queue:
+            if not isinstance(entry.get("path"), Path):
+                continue
             entry["status"] = "pending"
             entry["result"] = ""
             entry["progress"] = 0
+            entry["detail"] = ""
         self.result_path = None
         self.report_path = None
         self.workdir = None
@@ -972,7 +1255,8 @@ class MainWindow(QMainWindow):
             return None
         key = os.path.normcase(str(Path(file).resolve()))
         for entry in self.batch_queue:
-            if os.path.normcase(str(entry["path"])) == key:
+            path = entry.get("path")
+            if isinstance(path, Path) and os.path.normcase(str(path)) == key:
                 return entry
         return None
 
@@ -992,6 +1276,7 @@ class MainWindow(QMainWindow):
             entry["status"] = "running"
             entry["result"] = ""
             entry["progress"] = 0
+            entry["detail"] = ""
         self.result_path = None
         self.report_path = None
         self.workdir = None
@@ -1058,16 +1343,17 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setEnabled(False)
         self.btn_settings.setEnabled(True)
         total = len(self.batch_files)
+        analyzed = [entry for entry in self.batch_queue if isinstance(entry.get("path"), Path)]
         if self.batch_cancelled:
-            for entry in self.batch_queue:
+            for entry in analyzed:
                 if entry.get("status") in ("pending", "running"):
                     entry["status"] = "cancel"
             self.status_label.setText("批量已取消" if total > 1 else "已取消")
             self._log("WARN", "分析已取消")
         else:
-            done = sum(1 for entry in self.batch_queue if entry.get("status") == "done")
-            failed = sum(1 for entry in self.batch_queue if entry.get("status") == "error")
-            partial_count = sum(1 for entry in self.batch_queue if entry.get("status") == "partial")
+            done = sum(1 for entry in analyzed if entry.get("status") == "done")
+            failed = sum(1 for entry in analyzed if entry.get("status") == "error")
+            partial_count = sum(1 for entry in analyzed if entry.get("status") == "partial")
             if total > 1:
                 self.status_label.setText(f"批量结束：成功 {done}/{total}，部分完成 {partial_count}，失败 {failed}")
                 self._log(
@@ -1426,6 +1712,10 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.process.kill()
+        for thread in list(self.link_jobs):
+            thread.terminate()
+            thread.wait(1000)
+        self.link_jobs.clear()
         for dialog in (self.version_dialog, self.contact_dialog):
             if dialog is not None:
                 if isinstance(dialog, VersionInfoDialog):

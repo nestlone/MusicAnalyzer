@@ -43,6 +43,10 @@ DEFAULTS = {
         "mirror_mode": "auto",
         "hf_endpoint": "",
     },
+    "link_parse": {
+        "api_base": "https://videoanalysis.api.nestlone.com",
+        "api_key": "vpa_b4c6f80f54cc_59e707338a36fa14e4dffad49c0c1a18e0d537c152f97758",
+    },
 }
 
 
@@ -104,6 +108,8 @@ def redacted_config(cfg: dict) -> dict:
         out["soniox"]["api_key"] = "***"
     if out.get("llm", {}).get("api_key"):
         out["llm"]["api_key"] = "***"
+    if out.get("link_parse", {}).get("api_key"):
+        out["link_parse"]["api_key"] = "***"
     return out
 
 

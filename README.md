@@ -36,8 +36,8 @@ Windows 本地音乐分析流水线，PySide6 桌面界面：
 ```bat
 build_launcher.bat
 git add <发布文件>
-git commit -m "Release v0.3.8"
-git tag v0.3.8
+git commit -m "Release v0.3.9"
+git tag v0.3.9
 git push origin main --tags
 ```
 
@@ -136,6 +136,8 @@ pip install -r requirements-optional.txt
 ## 批量分析
 
 - 一次拖入多个音频或整个文件夹，也可以点“选择文件（可多选）”“选择文件夹”。
+- 也可以在拖拽区下方粘贴抖音作品链接、主页链接、抖音号或分享文本，点“提取音频”自动解析并下载音频加入队列（抖音走解析接口：作品链接批量解析，主页链接/抖音号会展开其作品列表；其他站点走 yt-dlp；提取的音频保存在安装目录 `downloads/`）。
+- 也可以把 `.txt` 拖进拖拽区（一行一个链接、主页链接或抖音号，支持 UTF-8/GBK），批量提取；提取进度显示在右侧歌曲列表，失败的项以文字提示并跳过，不影响其余项。
 - 批量队列按顺序逐首执行，当前歌曲的阶段进度仍显示在下方阶段表。
 - 每首显示等待中 / 分析中 / 完成 / 失败 / 已取消；双击队列行可打开该歌曲的结果查看器。
 - 某首失败会记录并继续下一首；点“取消”会停止当前批次。
@@ -148,6 +150,7 @@ pip install -r requirements-optional.txt
 
 - **Soniox**：API Key、模型（默认 `stt-async-v6`）、语言提示（默认 `zh,en`）、可选翻译目标。
 - **LLM**：Base URL（默认 `https://api.deepseek.com`）、API Key、模型（默认 `deepseek-flash`）、思考模式开关、思考参数名、温度、最大输出。
+- **抖音链接解析**：解析接口地址（默认 `https://videoanalysis.api.nestlone.com`）与 API Key（默认使用内置 Key，可自行覆盖）。
 - **分轨**：Demucs 模型、设备（CPU/CUDA）、是否允许分轨失败后使用原曲。
 - **追加钢琴/吉他分轨**：勾选后保留 4 轨高质量结果，再跑一次 `htdemucs_6s` 补出 piano/guitar 轨。`htdemucs_6s` 的钢琴轨可能有串音和伪影，只作为参考；其他弦乐/合成器仍会留在 other。
 - **输出目录**。

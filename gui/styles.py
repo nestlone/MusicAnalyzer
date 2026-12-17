@@ -56,6 +56,20 @@ QPushButton#Danger {
     color: #b00020;
     border-color: #e7b7bf;
 }
+QPushButton#LinkButton {
+    color: #2f5fd0;
+    border-color: #9bb3f4;
+    font-weight: 600;
+}
+QPushButton#LinkButton:hover {
+    background: #eef3ff;
+    border-color: #4b7bec;
+}
+QPushButton#LinkButton:disabled {
+    color: #a8afbf;
+    border-color: #e3e6ee;
+    background: #f0f1f5;
+}
 QListWidget#SongQueueList {
     background: transparent;
     border: none;

@@ -97,6 +97,13 @@ class SettingsDialog(QDialog):
         self.llm_timeout.setRange(30, 1200)
         self.llm_timeout.setValue(int(llm.get("timeout", 300)))
 
+        link_parse = self.cfg.setdefault("link_parse", {})
+        self.link_api_base = QLineEdit(
+            link_parse.get("api_base", "https://videoanalysis.api.nestlone.com")
+        )
+        self.link_api_key = QLineEdit(link_parse.get("api_key", ""))
+        self.link_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+
         self.show_keys = QCheckBox("显示密钥")
         self.show_keys.toggled.connect(self._toggle_keys)
 
@@ -114,7 +121,6 @@ class SettingsDialog(QDialog):
         form.addRow("温度", self.llm_temp)
         form.addRow("最大输出 tokens", self.llm_max_tokens)
         form.addRow("超时（秒）", self.llm_timeout)
-        form.addRow("", self.show_keys)
         hint = QLabel(
             "DeepSeek 官方接口使用 thinking: {type: enabled}；"
             "Qwen 风格端点可选 enable_thinking，其他端点可选 reasoning_effort。"
@@ -122,6 +128,10 @@ class SettingsDialog(QDialog):
         hint.setWordWrap(True)
         hint.setObjectName("Hint")
         form.addRow("", hint)
+        form.addRow(QLabel("<b>抖音链接解析</b>"))
+        form.addRow("接口地址", self.link_api_base)
+        form.addRow("API Key", self.link_api_key)
+        form.addRow("", self.show_keys)
         return tab
 
     def _pipeline_tab(self) -> QWidget:
@@ -208,6 +218,7 @@ class SettingsDialog(QDialog):
         mode = QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password
         self.soniox_key.setEchoMode(mode)
         self.llm_key.setEchoMode(mode)
+        self.link_api_key.setEchoMode(mode)
 
     def _browse_output(self) -> None:
         path = QFileDialog.getExistingDirectory(
@@ -261,6 +272,12 @@ class SettingsDialog(QDialog):
         downloads = self.cfg.setdefault("downloads", {})
         downloads["mirror_mode"] = self.mirror_mode.currentData()
         downloads["hf_endpoint"] = self.hf_endpoint.text().strip()
+
+        link_parse = self.cfg.setdefault("link_parse", {})
+        link_parse["api_base"] = (
+            self.link_api_base.text().strip() or "https://videoanalysis.api.nestlone.com"
+        )
+        link_parse["api_key"] = self.link_api_key.text().strip()
 
         save_config(self.cfg)
         self.accept()

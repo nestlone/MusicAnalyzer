@@ -32,5 +32,9 @@
   "downloads": {
     "mirror_mode": "auto",
     "hf_endpoint": ""
+  },
+  "link_parse": {
+    "api_base": "https://videoanalysis.api.nestlone.com",
+    "api_key": ""
   }
 }
